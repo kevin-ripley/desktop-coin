@@ -8,6 +8,7 @@ import {
   enrichWithOllama,
   logAnalysis,
 } from '../engine';
+import { enrichFeaturesFromDex } from '../services/dexScreenerService';
 
 export function useRiskAnalysis(selectedCoin: Coin | null) {
   const [result, setResult] = useState<RiskResult | null>(null);
@@ -31,7 +32,11 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
         if (!cancelled) setResult(fastResult);
 
         // Step 2: enrich with Solana RPC on-chain data
-        const fullFeats = await enrichFeaturesOnChain(selectedCoin.address, fastFeats);
+        const onChainFeats = await enrichFeaturesOnChain(selectedCoin.address, fastFeats);
+
+        // Step 2.5: enrich with DexScreener market data (maxDrawdown1h, botVolumeRatio, volume5m,
+        //           dexBoostActive, priorLaunchMaxMcap via same-symbol search)
+        const fullFeats = await enrichFeaturesFromDex(selectedCoin.address, onChainFeats, selectedCoin.symbol);
         const fullResult = scoreToken(selectedCoin.address, fullFeats, 'full');
         if (!cancelled) setFeatures(fullFeats);
 

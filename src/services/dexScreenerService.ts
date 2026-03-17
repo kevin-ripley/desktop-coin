@@ -6,16 +6,19 @@
  * Extracts fields from the DexScreener API response that are not available
  * from the live WebSocket feed or Solana RPC:
  *
- *   maxDrawdown1h   ← priceChange.h1 (if negative)
- *   botVolumeRatio  ← derived from txns.h1 buy/sell counts
- *   volume5m        ← volume.m5 (fills in for CA lookups)
+ *   maxDrawdown1h      ← priceChange.h1 (if negative)
+ *   botVolumeRatio     ← derived from txns.h1 buy/sell counts
+ *   volume5m           ← volume.m5 (fills in for CA lookups)
+ *   dexBoostActive     ← boosts.active > 0 (paid DexScreener listing)
+ *   priorLaunchMaxMcap ← max marketCap of other Solana tokens with same symbol
  *
  * Free, no API key, CORS-open.
  */
 
 import type { EngineFeatures } from '../engine/types';
 
-const DEXSCREENER_URL = 'https://api.dexscreener.com/latest/dex/tokens/';
+const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens/';
+const DEXSCREENER_SEARCH_URL = 'https://api.dexscreener.com/latest/dex/search?q=';
 
 interface DexPairFull {
   chainId: string;
@@ -26,16 +29,20 @@ interface DexPairFull {
   txns?: {
     m5?:  { buys: number; sells: number };
     h1?:  { buys: number; sells: number };
+    h6?:  { buys: number; sells: number };
     h24?: { buys: number; sells: number };
   };
   liquidity?: { usd?: number };
   marketCap?: number;
   fdv?: number;
+  boosts?: { active?: number };
+  info?: { holders?: number };
+  baseToken?: { address?: string; symbol?: string; name?: string };
 }
 
 async function fetchPair(mintAddress: string): Promise<DexPairFull | null> {
   try {
-    const res = await fetch(`${DEXSCREENER_URL}${mintAddress}`, {
+    const res = await fetch(`${DEXSCREENER_TOKENS_URL}${mintAddress}`, {
       signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) return null;
@@ -46,6 +53,42 @@ async function fetchPair(mintAddress: string): Promise<DexPairFull | null> {
     return solana.sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0))[0];
   } catch {
     return null;
+  }
+}
+
+/**
+ * Search DexScreener for other Solana tokens with the same symbol.
+ * Returns the highest market cap ($) found among prior launches,
+ * excluding the current mint. Returns 0 if none found.
+ *
+ * Used to detect repeat pump-and-dump launches under the same name.
+ */
+async function findPriorLaunchMaxMcap(
+  symbol: string,
+  currentMint: string,
+): Promise<number> {
+  if (!symbol || symbol.length < 2) return 0;
+  try {
+    const res = await fetch(
+      `${DEXSCREENER_SEARCH_URL}${encodeURIComponent(symbol)}`,
+      { signal: AbortSignal.timeout(8_000) },
+    );
+    if (!res.ok) return 0;
+    const data = await res.json();
+    const pairs: DexPairFull[] = data?.pairs ?? [];
+
+    let maxMcap = 0;
+    for (const p of pairs) {
+      // Only Solana, only exact symbol match, exclude the current token
+      if (p.chainId !== 'solana') continue;
+      if (p.baseToken?.address === currentMint) continue;
+      if (p.baseToken?.symbol?.toUpperCase() !== symbol.toUpperCase()) continue;
+      const mc = p.marketCap ?? p.fdv ?? 0;
+      if (mc > maxMcap) maxMcap = mc;
+    }
+    return maxMcap;
+  } catch {
+    return 0;
   }
 }
 
@@ -75,23 +118,29 @@ function deriveBotVolumeRatio(txns: { buys: number; sells: number }): number {
 /**
  * Enrich EngineFeatures with DexScreener market data.
  * Only overwrites null fields — does not replace live feed data already populated.
+ *
+ * @param tokenSymbol  e.g. "BONK" — used for repeat-launch detection search
  */
 export async function enrichFeaturesFromDex(
   mintAddress: string,
   feats: EngineFeatures,
+  tokenSymbol?: string,
 ): Promise<EngineFeatures> {
-  const pair = await fetchPair(mintAddress);
-  if (!pair) return feats;
+  const [pair, priorMcap] = await Promise.all([
+    fetchPair(mintAddress),
+    tokenSymbol ? findPriorLaunchMaxMcap(tokenSymbol, mintAddress) : Promise.resolve(0),
+  ]);
+  if (!pair && priorMcap === 0) return feats;
 
   // maxDrawdown1h: use h1 price change if it's a drop (negative value)
-  const priceChange1h = pair.priceChange?.h1 ?? null;
+  const priceChange1h = pair?.priceChange?.h1 ?? null;
   const maxDrawdown1h =
     priceChange1h !== null && priceChange1h < 0
       ? priceChange1h
       : feats.maxDrawdown1h;
 
   // botVolumeRatio: derived from h1 txn counts
-  const h1Txns = pair.txns?.h1;
+  const h1Txns = pair?.txns?.h1;
   const botVolumeRatio =
     h1Txns && (h1Txns.buys + h1Txns.sells) > 5
       ? deriveBotVolumeRatio(h1Txns)
@@ -99,15 +148,38 @@ export async function enrichFeaturesFromDex(
 
   // volume5m: fill in if not already set by live feed
   const volume5m =
-    feats.volume5m === 0 && (pair.volume?.m5 ?? 0) > 0
-      ? pair.volume!.m5!
+    feats.volume5m === 0 && (pair?.volume?.m5 ?? 0) > 0
+      ? pair!.volume!.m5!
       : feats.volume5m;
 
   // marketCapUsd: prefer DexScreener's value if we don't have one
   const marketCapUsd =
     feats.marketCapUsd === 0
-      ? (pair.marketCap ?? pair.fdv ?? 0)
+      ? (pair?.marketCap ?? pair?.fdv ?? 0)
       : feats.marketCapUsd;
+
+  // holderCount: use DexScreener's info.holders if Helius didn't return one.
+  // Fall back to cumulative unique-buyer estimate (h24 buys ≈ lower bound on unique holders).
+  let holderCount = feats.holderCount;
+  if (holderCount == null || holderCount <= 1) {
+    if (pair?.info?.holders != null && pair.info.holders > 1) {
+      holderCount = pair.info.holders;
+    } else {
+      const h24Buys = pair?.txns?.h24?.buys ?? 0;
+      const h6Buys  = pair?.txns?.h6?.buys  ?? 0;
+      const est = Math.max(h24Buys, h6Buys);
+      if (est > 1) holderCount = est;
+    }
+  }
+
+  // dexBoostActive: developer paid for a DexScreener boost — positive sustainability signal
+  const dexBoostActive = pair
+    ? (pair.boosts?.active ?? 0) > 0
+    : feats.dexBoostActive;
+
+  // priorLaunchMaxMcap: highest MC seen in prior launches with the same symbol
+  const priorLaunchMaxMcap =
+    priorMcap > 0 ? priorMcap : feats.priorLaunchMaxMcap;
 
   return {
     ...feats,
@@ -115,5 +187,8 @@ export async function enrichFeaturesFromDex(
     botVolumeRatio,
     volume5m,
     marketCapUsd,
+    holderCount,
+    dexBoostActive,
+    priorLaunchMaxMcap,
   };
 }

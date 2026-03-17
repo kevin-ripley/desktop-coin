@@ -57,6 +57,10 @@ export interface EngineFeatures {
   initialBuySol: number;    // SOL spent on initial buy at creation
   vSolReserves: number;     // lamports
   vTokenReserves: number;   // raw token units
+
+  // DexScreener market signals
+  dexBoostActive: boolean | null;    // developer paid for DexScreener boost — positive signal
+  priorLaunchMaxMcap: number | null; // highest MC ($) reached by a prior launch with same symbol
 }
 
 // ── Engine output ─────────────────────────────────────────────────────────

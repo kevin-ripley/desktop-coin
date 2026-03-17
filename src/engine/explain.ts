@@ -24,6 +24,7 @@ export function buildExplanation(
   if (feats.devHoldPct !== null && feats.devHoldPct < 5) positiveSignals.push(`Low dev holdings (${feats.devHoldPct.toFixed(1)}%) — reduced dump risk.`);
   if (feats.top10HolderPct !== null && feats.top10HolderPct < 35) positiveSignals.push('Healthy holder distribution — supply not overly concentrated.');
   if (feats.hasTwitter || feats.hasTelegram) positiveSignals.push('Social presence detected — some community accountability.');
+  if (feats.dexBoostActive === true) positiveSignals.push('Team paid for DexScreener boost — signals active project investment.');
 
   // Negative signals from flags
   flags.forEach(f => {

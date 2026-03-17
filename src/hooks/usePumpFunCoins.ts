@@ -23,6 +23,7 @@ import {
   subscribeNewTokens,
 } from '../services/pumpFunService';
 import { scoreToken, coinToFeatures } from '../engine';
+import { addToReviewQueue } from '../engine/autoTrainer';
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -137,6 +138,9 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
         const quickFeats = coinToFeatures(stub);
         const quickResult = scoreToken(stub.address, quickFeats, 'fast');
         stub.quickRiskScore = quickResult.scores.overallRiskScore;
+
+        // Queue for background outcome review after 2h (auto-training)
+        addToReviewQueue({ address: stub.address, name: stub.name, symbol: stub.symbol, mc: stub.mc });
 
         setCoins((prev) => {
           if (prev.some((c) => c.address === token.mint)) return prev;

@@ -11,6 +11,8 @@ import { useRiskAnalysis } from './hooks/useRiskAnalysis';
 import { getFeedbackStats, getRecentOutcomes, wasModelCorrect, loadLearnedModel, trainModel, getModelVersion, loadFeedback } from './engine';
 import type { LearnedModel } from './engine';
 import { lookupTokenByMint } from './services/tokenLookupService';
+import { processReviewQueue, getQueueStats } from './engine/autoTrainer';
+import type { AutoTrainResult } from './engine/autoTrainer';
 import { useWallet } from '@solana/wallet-adapter-react';
 import '@solana/wallet-adapter-react-ui/styles.css';
 
@@ -71,6 +73,10 @@ export function App() {
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [learnedModel, setLearnedModel] = useState<LearnedModel | null>(() => loadLearnedModel());
+  const [autoTraining, setAutoTraining] = useState(false);
+  const [autoTrainResult, setAutoTrainResult] = useState<AutoTrainResult | null>(null);
+  const [autoTrainProgress, setAutoTrainProgress] = useState<{ done: number; total: number } | null>(null);
+  const [queueStats, setQueueStats] = useState(() => getQueueStats());
   const { connected } = useWallet();
 
   // Live pump.fun data — replaces all mock coin state and fake price intervals
@@ -518,12 +524,19 @@ export function App() {
                             </div>
                           </div>
                           <div className="bg-zinc-950 rounded-2xl py-4">
-                            <div className="text-xs text-zinc-400">BUNDLE RISK</div>
+                            <div className="text-xs text-zinc-400">BOT RISK</div>
                             {riskLoading && !riskFeatures ? (
                               <div className="text-xl font-semibold mt-1 text-zinc-600 animate-pulse">…</div>
                             ) : (
-                              <div className={`text-xl font-semibold mt-1 ${selectedCoin.bundlePct === -1 ? 'text-zinc-600' : selectedCoin.bundlePct > 30 ? 'text-red-400' : 'text-emerald-400'}`}>
-                                {selectedCoin.bundlePct === -1 ? '—' : `${selectedCoin.bundlePct}%`}
+                              <div className={`text-xl font-semibold mt-1 ${
+                                riskFeatures?.botVolumeRatio == null ? 'text-zinc-600'
+                                : riskFeatures.botVolumeRatio > 0.7 ? 'text-red-400'
+                                : riskFeatures.botVolumeRatio > 0.4 ? 'text-amber-400'
+                                : 'text-emerald-400'
+                              }`}>
+                                {riskFeatures?.botVolumeRatio != null
+                                  ? `${(riskFeatures.botVolumeRatio * 100).toFixed(0)}%`
+                                  : '—'}
                               </div>
                             )}
                           </div>
@@ -746,6 +759,33 @@ export function App() {
                   </div>
                   <div className="flex gap-2">
                     <button
+                      onClick={async () => {
+                        if (autoTraining) return;
+                        setAutoTraining(true);
+                        setAutoTrainResult(null);
+                        setAutoTrainProgress({ done: 0, total: queueStats.reviewable });
+                        const result = await processReviewQueue((done, total) => {
+                          setAutoTrainProgress({ done, total });
+                        });
+                        setAutoTrainResult(result);
+                        setAutoTraining(false);
+                        setQueueStats(getQueueStats());
+                        setLearnedModel(trainModel());
+                      }}
+                      disabled={autoTraining || queueStats.reviewable === 0}
+                      className={`px-5 py-2.5 rounded-2xl text-sm font-medium transition ${
+                        autoTraining
+                          ? 'bg-cyan-900 text-cyan-400 cursor-wait'
+                          : queueStats.reviewable === 0
+                          ? 'bg-zinc-800 text-zinc-600 cursor-not-allowed'
+                          : 'bg-cyan-700 hover:bg-cyan-600 text-white'
+                      }`}
+                    >
+                      {autoTraining
+                        ? `Reviewing… ${autoTrainProgress?.done ?? 0}/${autoTrainProgress?.total ?? 0}`
+                        : `Auto-Train (${queueStats.reviewable} ready)`}
+                    </button>
+                    <button
                       onClick={() => {
                         const model = trainModel();
                         setLearnedModel(model);
@@ -779,6 +819,18 @@ export function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Auto-train result banner */}
+                {autoTrainResult && (
+                  <div className="mb-4 px-5 py-3 bg-cyan-950 border border-cyan-800 rounded-2xl text-sm text-cyan-300 flex items-center justify-between">
+                    <span>
+                      Auto-train complete — <strong>{autoTrainResult.newLabels}</strong> new labels added
+                      {autoTrainResult.skipped > 0 && `, ${autoTrainResult.skipped} already labeled`}
+                      {autoTrainResult.errors > 0 && `, ${autoTrainResult.errors} errors`}
+                    </span>
+                    <button onClick={() => setAutoTrainResult(null)} className="text-cyan-600 hover:text-cyan-400 ml-4">✕</button>
+                  </div>
+                )}
 
                 {/* Status card */}
                 <div className="bg-zinc-900 border border-zinc-700 rounded-3xl p-8 mb-6">

@@ -42,6 +42,7 @@ export function scoreToken(
   if (feats.replyCount > 20) positiveReduction += 5;
   if (feats.top10HolderPct !== null && feats.top10HolderPct < 35) positiveReduction += 10;
   if (feats.devHoldPct !== null && feats.devHoldPct < 5) positiveReduction += 12;
+  if (feats.dexBoostActive === true) positiveReduction += 8; // paid DexScreener listing signals team investment
 
   const overallRisk = Math.min(100, Math.max(0,
     50 + riskFromFlags + agePenalty - positiveReduction
@@ -142,5 +143,8 @@ export function coinToFeatures(coin: Coin): EngineFeatures {
     initialBuySol: 0,  // populated from WS event if stored
     vSolReserves: coin.vSolReserves ?? 0,
     vTokenReserves: coin.vTokenReserves ?? 0,
+
+    dexBoostActive: null,
+    priorLaunchMaxMcap: null,
   };
 }

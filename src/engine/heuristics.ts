@@ -124,5 +124,24 @@ export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
     });
   }
 
+  // ── Repeat launch detection ───────────────────────────────────────────────
+  // Prior token with same symbol that previously reached >$100k market cap
+  // is a strong indicator of serial pump-and-dump behavior.
+  if (feats.priorLaunchMaxMcap !== null && feats.priorLaunchMaxMcap > 100_000) {
+    flags.push({
+      code: 'REPEAT_LAUNCH_PUMPED',
+      label: 'Same symbol previously reached >$100k market cap',
+      severity: 'high',
+      details: `A prior token with this symbol peaked at ~$${(feats.priorLaunchMaxMcap / 1000).toFixed(0)}k. Serial re-launches of the same name are a common pump-and-dump pattern.`,
+    });
+  } else if (feats.priorLaunchMaxMcap !== null && feats.priorLaunchMaxMcap > 10_000) {
+    flags.push({
+      code: 'REPEAT_LAUNCH',
+      label: 'Same symbol launched before',
+      severity: 'low',
+      details: `A prior token with this symbol reached ~$${(feats.priorLaunchMaxMcap / 1000).toFixed(0)}k. This name has been used before — do additional research on the team's history.`,
+    });
+  }
+
   return flags;
 }

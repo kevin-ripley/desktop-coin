@@ -38,6 +38,7 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 | CA search field on Coin Analysis tab | ✅ | `src/App.tsx` analysis tab |
 | CA paste lookup (any pump.fun token by address) | ✅ | `src/services/tokenLookupService.ts` |
 | On-chain enrichment via Helius (holder count, mint auth, top-10) | ✅ | `src/engine/onChain.ts`, `src/services/heliusService.ts` |
+| DexScreener enrichment (maxDrawdown1h, botVolumeRatio, volume5m, marketCap) | ✅ | `src/services/dexScreenerService.ts` → `enrichFeaturesFromDex()` |
 | Optional Ollama LLM enhancement | ✅ | `src/engine/explain.ts` → `enrichWithOllama()` |
 | Phantom wallet connect | ✅ | `src/solana/WalletContext.tsx`, `src/components/HeaderWallet.tsx` |
 | SOL balance display | ✅ | `src/components/RealBalancePanel.tsx` |
@@ -87,7 +88,7 @@ src/
     index.ts                      Re-exports all engine public API
   hooks/
     usePumpFunCoins.ts            Live WS feed. Fast-scores on arrival. Subscribes to trade events.
-    useRiskAnalysis.ts            fast → onChain → Ollama pipeline. Returns result + features.
+    useRiskAnalysis.ts            fast → onChain → DexScreener → Ollama pipeline. Returns result + features.
   services/
     pumpFunService.ts             pumpportal.fun WS (new tokens + trade events), IPFS metadata,
                                   CoinGecko SOL price. subscribeNewTokens() returns { cleanup, subscribeMint }.
@@ -96,6 +97,9 @@ src/
                                   heliusConnection uses stable mainnet URL for @solana/web3.js calls.
                                   getTokenHolderCount races beta + mainnet fetch — fastest wins.
                                   Falls back to public mainnet RPC if not configured.
+    dexScreenerService.ts         DexScreener enrichment. enrichFeaturesFromDex() adds maxDrawdown1h,
+                                  botVolumeRatio (from txns.h1 buy/sell counts), volume5m, marketCapUsd.
+                                  Free, no API key, CORS-open. Only overwrites null/zero fields.
   components/
     RiskAnalysisPanel.tsx         AI verdict UI. Outcome buttons. Model correctness indicator.
     HeaderWallet.tsx              Phantom connect/disconnect
