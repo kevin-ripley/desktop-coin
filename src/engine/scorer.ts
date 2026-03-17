@@ -24,10 +24,19 @@ export function scoreToken(
   }, 0);
 
   // ── Age signal ────────────────────────────────────────────────────────────
-  // Fresh coins (< 2 min) are higher risk due to unknown behavior
   let agePenalty = 0;
-  if (feats.ageMinutes < 2) agePenalty = 10;
-  else if (feats.ageMinutes < 10) agePenalty = 5;
+  if (feats.ageMinutes < 2)  agePenalty = 12;
+  else if (feats.ageMinutes < 10) agePenalty = 6;
+
+  // ── Market cap context ────────────────────────────────────────────────────
+  // Sub-$5k MC = almost certainly still farm stage or dead; >$500k with LP = real
+  let mcPenalty = 0;
+  if (feats.marketCapUsd !== null && feats.marketCapUsd < 5_000 && !feats.isGraduated) mcPenalty = 10;
+
+  // ── Holder growth signal ─────────────────────────────────────────────────
+  let holderGrowthBonus = 0;
+  if (feats.holderGrowth24h !== null && feats.holderGrowth24h > 20) holderGrowthBonus = 8;
+  else if (feats.holderGrowth24h !== null && feats.holderGrowth24h > 5)  holderGrowthBonus = 4;
 
   // ── Positive factors reduce risk score ───────────────────────────────────
   let positiveReduction = 0;
@@ -42,19 +51,66 @@ export function scoreToken(
   if (feats.replyCount > 20) positiveReduction += 5;
   if (feats.top10HolderPct !== null && feats.top10HolderPct < 35) positiveReduction += 10;
   if (feats.devHoldPct !== null && feats.devHoldPct < 5) positiveReduction += 12;
-  if (feats.dexBoostActive === true) positiveReduction += 8; // paid DexScreener listing signals team investment
+  if (feats.dexBoostActive === true) positiveReduction += 8;
+  positiveReduction += holderGrowthBonus;
 
   const overallRisk = Math.min(100, Math.max(0,
-    50 + riskFromFlags + agePenalty - positiveReduction
+    50 + riskFromFlags + agePenalty + mcPenalty - positiveReduction
   ));
 
-  // ── Derived probabilities ─────────────────────────────────────────────────
-  const rugPullProbability = Math.min(1, (
-    flags.filter(f => ['MINT_AUTH_ACTIVE', 'LP_DEV_CONTROLLED', 'RAPID_LP_WITHDRAWAL', 'DEV_DUMPING'].includes(f.code)).length * 0.25
-  ));
+  // ── Derived probabilities (independent signals, not derived from overallRisk) ─
+  //
+  // Rug Prob — intentional malicious exit by dev/team
+  let rugScore = 0;
+  if (feats.mintAuthorityActive === true)           rugScore += 28;
+  if (feats.freezeAuthorityActive === true)         rugScore += 18;
+  if (feats.lpLocked === false)                     rugScore += 20;
+  if (feats.lpOwnedByDev === true)                  rugScore += 22;
+  if (feats.devHoldPct !== null && feats.devHoldPct > 10)  rugScore += 15;
+  if (feats.devHoldPct !== null && feats.devHoldPct > 20)  rugScore += 10; // extra
+  if (flags.some(f => f.code === 'PRIOR_LAUNCH_RUG'))      rugScore += 18;
+  // Reduce if dev hold is verifiably low or LP is locked
+  if (feats.devHoldPct !== null && feats.devHoldPct < 3)   rugScore -= 15;
+  if (feats.lpLocked === true)                              rugScore -= 20;
+  if (feats.mintAuthorityActive === false)                  rugScore -= 18;
+  const rugPullProbability = Math.min(0.98, Math.max(0, rugScore) / 100);
 
-  const collapseRiskProbability = Math.min(1, overallRisk / 100);
-  const sustainabilityScore = Math.max(0, 1 - overallRisk / 100);
+  // Collapse Risk — organic price collapse signals (not necessarily malicious)
+  let collapseScore = 0;
+  if (flags.some(f => f.code === 'BOT_DOMINATED_VOLUME'))  collapseScore += 22;
+  if (flags.some(f => f.code === 'LOW_HOLDER_COUNT'))      collapseScore += 18;
+  if (flags.some(f => f.code === 'SNIPER_DOMINATED'))      collapseScore += 12;
+  if (feats.top10HolderPct !== null && feats.top10HolderPct > 60) collapseScore += 18;
+  else if (feats.top10HolderPct !== null && feats.top10HolderPct > 40) collapseScore += 8;
+  if (!feats.hasTwitter && !feats.hasTelegram && !feats.hasWebsite) collapseScore += 12;
+  if (feats.holderCount !== null && feats.holderCount < 30) collapseScore += 15;
+  if (feats.maxDrawdown1h !== null && feats.maxDrawdown1h < -40)   collapseScore += 18;
+  if (feats.buyPressureH1 !== null && feats.buyPressureH1 < 0.35)  collapseScore += 14;
+  // Reduce on positive signals
+  if (feats.isGraduated)                                   collapseScore -= 15;
+  if (feats.holderCount !== null && feats.holderCount > 300) collapseScore -= 12;
+  if (feats.buyPressureH1 !== null && feats.buyPressureH1 > 0.6)  collapseScore -= 10;
+  if (feats.isKingOfHill)                                  collapseScore -= 8;
+  const collapseRiskProbability = Math.min(0.98, Math.max(0, collapseScore) / 100);
+
+  // Sustainability — independent positive signal accumulation (not just 1 - collapse)
+  let sustainScore = 0;
+  if (feats.lpLocked === true)                             sustainScore += 25;
+  if (feats.mintAuthorityActive === false)                 sustainScore += 18;
+  if (feats.freezeAuthorityActive === false)               sustainScore += 10;
+  if (feats.isGraduated)                                   sustainScore += 18;
+  if (feats.isKingOfHill)                                  sustainScore += 8;
+  if (feats.top10HolderPct !== null && feats.top10HolderPct < 35)  sustainScore += 12;
+  if (feats.devHoldPct !== null && feats.devHoldPct < 5)            sustainScore += 14;
+  if (feats.holderCount !== null && feats.holderCount > 200)        sustainScore += 10;
+  if (feats.holderCount !== null && feats.holderCount > 500)        sustainScore += 8; // extra
+  if (feats.hasTwitter)    sustainScore += 5;
+  if (feats.hasTelegram)   sustainScore += 5;
+  if (feats.hasWebsite)    sustainScore += 4;
+  if (feats.replyCount > 20) sustainScore += 6;
+  if (feats.buyPressureH1 !== null && feats.buyPressureH1 > 0.55) sustainScore += 8;
+  if (feats.dexBoostActive === true) sustainScore += 6;
+  const sustainabilityScore = Math.min(0.97, Math.max(0, sustainScore) / 100);
 
   // ── Confidence: how much data did we have? ────────────────────────────────
   // Low confidence = fast score from WS data only
@@ -146,5 +202,13 @@ export function coinToFeatures(coin: Coin): EngineFeatures {
 
     dexBoostActive: null,
     priorLaunchMaxMcap: null,
+
+    // Technical / multi-timeframe — populated by dexScreenerService
+    priceChangeM5:  null,
+    priceChangeH1:  null,
+    priceChangeH6:  null,
+    buyPressureH1:  null,
+    volumeH1usd:    null,
+    volumeH6usd:    null,
   };
 }

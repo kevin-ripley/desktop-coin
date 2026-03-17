@@ -1,20 +1,35 @@
-import { useState } from 'react';
-import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2 } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2, Upload } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { format } from 'date-fns';
 import { HeaderWallet } from './components/HeaderWallet';
 import { RealBalancePanel } from './components/RealBalancePanel';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
+import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
 import { usePumpFunCoins } from './hooks/usePumpFunCoins';
 import { useRiskAnalysis } from './hooks/useRiskAnalysis';
 import { getFeedbackStats, getRecentOutcomes, wasModelCorrect, loadLearnedModel, trainModel, getModelVersion, loadFeedback } from './engine';
 import type { LearnedModel } from './engine';
 import { lookupTokenByMint } from './services/tokenLookupService';
+import { checkMacroEMAStructure } from './engine/technicals';
 import { processReviewQueue, getQueueStats } from './engine/autoTrainer';
 import type { AutoTrainResult } from './engine/autoTrainer';
+import {
+  checkBackendHealth,
+  syncFeedbackToBackend,
+  triggerBackendTrain,
+  getBackendModelStatus,
+  type BackendModelStatus,
+} from './services/backendService';
 import { useWallet } from '@solana/wallet-adapter-react';
 import '@solana/wallet-adapter-react-ui/styles.css';
+import { TradeImportModal } from './components/TradeImportModal';
+import {
+  loadImportedTrades,
+  saveImportedTrades,
+  type ImportedTrade,
+} from './services/tradeImportService';
 
 export interface Coin {
   id: number;
@@ -58,8 +73,30 @@ interface Trade {
   currentPrice: number;
   pnl: number;
   timestamp: Date;
+  status?: 'open' | 'closed';
+  closePrice?: number;
+  closedAt?: Date;
 }
 
+
+function formatAge(minutes: number): string {
+  if (minutes < 1) return '<1m';
+  if (minutes < 60) return `${Math.floor(minutes)}m`;
+  const h = Math.floor(minutes / 60);
+  const m = Math.floor(minutes % 60);
+  return m > 0 ? `${h}h${m}m` : `${h}h`;
+}
+
+/** Format a USD token price with enough significant digits to be readable. */
+function fmtPrice(p: number): string {
+  if (!p || p <= 0) return '—';
+  if (p >= 1_000)     return `$${p.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  if (p >= 1)         return `$${p.toFixed(4)}`;
+  if (p >= 0.01)      return `$${p.toFixed(6)}`;
+  if (p >= 0.000001)  return `$${p.toFixed(9)}`;
+  // Below 1e-6: use toPrecision to avoid scientific notation
+  return `$${p.toPrecision(4)}`;
+}
 
 export function App() {
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
@@ -77,10 +114,40 @@ export function App() {
   const [autoTrainResult, setAutoTrainResult] = useState<AutoTrainResult | null>(null);
   const [autoTrainProgress, setAutoTrainProgress] = useState<{ done: number; total: number } | null>(null);
   const [queueStats, setQueueStats] = useState(() => getQueueStats());
+  const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [backendStatus, setBackendStatus] = useState<BackendModelStatus | null>(null);
+  const [mlTraining, setMlTraining] = useState(false);
+  const [importedTrades, setImportedTrades] = useState<ImportedTrade[]>(() => loadImportedTrades());
+  const [showImportModal, setShowImportModal] = useState(false);
   const { connected } = useWallet();
 
+  // Backend health check + feedback sync on mount
+  // Runs once after startup — non-blocking, all failures are silently ignored
+  useEffect(() => {
+    (async () => {
+      const online = await checkBackendHealth();
+      setBackendOnline(online);
+      if (!online) return;
+      const { loadFeedback } = await import('./engine');
+      await syncFeedbackToBackend(loadFeedback());
+      const status = await getBackendModelStatus();
+      setBackendStatus(status);
+    })();
+  }, []);
+
   // Live pump.fun data — replaces all mock coin state and fake price intervals
-  const { coins, isLoading: coinsLoading, error: coinsError, wsConnected } = usePumpFunCoins();
+  const { coins, isLoading: coinsLoading, error: coinsError, wsConnected, refreshCountdown, forceRefresh } = usePumpFunCoins();
+
+  // Keep selectedCoin in sync with the live coins array so price/MC stay current
+  useEffect(() => {
+    if (!selectedCoin) return;
+    const live = coins.find(c => c.address === selectedCoin.address);
+    if (!live) return;
+    // Only update if something meaningful changed to avoid re-triggering analysis
+    if (live.price !== selectedCoin.price || live.mc !== selectedCoin.mc) {
+      setSelectedCoin(live);
+    }
+  }, [coins]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // AI engine analysis for the selected coin
   const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError } = useRiskAnalysis(selectedCoin);
@@ -88,14 +155,27 @@ export function App() {
   // Engine stats for AI Lab tab
   const engineStats = getFeedbackStats();
 
-  // Confidence filter: only show coins that pass the risk threshold (or unscored ones)
+  // HIGH CONFIDENCE filter — all 4 gates must pass (or be unknown → pass through):
+  //   1. MC >= $18,000
+  //   2. Risk score < 60 (or unscored)
+  //   3. Macro EMA bullish: EMA 25 > EMA 75 with positive slope (or < 10 price points → pass)
+  //   4. Dev hold ≤ 30% (or not yet loaded → pass)
   const RISK_FILTER_THRESHOLD = 60;
+  const MIN_MC_HIGH_CONFIDENCE = 18_000;
   const displayedCoins = showAllCoins
     ? coins
-    : coins.filter(coin =>
-        coin.quickRiskScore === undefined ||
-        coin.quickRiskScore < RISK_FILTER_THRESHOLD
-      );
+    : coins.filter(coin => {
+        // Gate 1: minimum market cap
+        if (coin.mc < MIN_MC_HIGH_CONFIDENCE) return false;
+        // Gate 2: risk score
+        if (coin.quickRiskScore !== undefined && coin.quickRiskScore >= RISK_FILTER_THRESHOLD) return false;
+        // Gate 3: macro EMA structure — exclude only when clearly bearish (false); null = not enough data → pass
+        const macroOk = checkMacroEMAStructure(coin.priceHistory ?? []);
+        if (macroOk === false) return false;
+        // Gate 4: dev hold — exclude only when known and > 30%
+        if (coin.devHold !== -1 && coin.devHold > 30) return false;
+        return true;
+      });
 
 
   const copyAddress = (address: string) => {
@@ -166,6 +246,29 @@ export function App() {
   const analyzeCoin = (coin: Coin) => {
     setSelectedCoin(coin);
     setActiveTab('analysis');
+  };
+
+  const closePosition = (tradeId: number) => {
+    setTrades(prev => prev.map(t =>
+      t.id === tradeId
+        ? { ...t, status: 'closed' as const, closePrice: t.currentPrice, closedAt: new Date() }
+        : t
+    ));
+  };
+
+  const handleImportTrades = (trades: ImportedTrade[], syncedCount: number) => {
+    setImportedTrades(prev => {
+      // Deduplicate by id then save
+      const existing = new Set(prev.map(t => t.id));
+      const merged = [...prev, ...trades.filter(t => !existing.has(t.id))];
+      saveImportedTrades(merged);
+      return merged;
+    });
+    setShowImportModal(false);
+    if (syncedCount > 0) {
+      setModalMessage(`Imported ${trades.length} trades. ${syncedCount} closed trades fed into the AI model.`);
+      setShowModal(true);
+    }
   };
 
   return (
@@ -338,12 +441,27 @@ export function App() {
                         </button>
                       </div>
                     </div>
-                    <div className="text-xs text-zinc-400">
-                      {coinsLoading
-                        ? <span className="animate-pulse">CONNECTING…</span>
-                        : coinsError
-                        ? '⚠ STREAM ERROR'
-                        : `LIVE • ${displayedCoins.length}/${coins.length} coins`}
+                    <div className="flex items-center gap-3">
+                      {!coinsLoading && !coinsError && (
+                        <button
+                          onClick={forceRefresh}
+                          title="Refresh market cap data from DexScreener"
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 transition text-[10px] text-zinc-400 hover:text-white"
+                        >
+                          <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M13.5 2.5A6.5 6.5 0 1 1 2 9" />
+                            <polyline points="1 3 2 9 8 8" />
+                          </svg>
+                          {refreshCountdown}s
+                        </button>
+                      )}
+                      <div className="text-xs text-zinc-400">
+                        {coinsLoading
+                          ? <span className="animate-pulse">CONNECTING…</span>
+                          : coinsError
+                          ? '⚠ STREAM ERROR'
+                          : `LIVE • ${displayedCoins.length}/${coins.length} coins`}
+                      </div>
                     </div>
                   </div>
 
@@ -362,11 +480,17 @@ export function App() {
                         </div>
                       </div>
                     )}
-                    {displayedCoins.map(coin => (
+                    {displayedCoins.map(coin => {
+                      const borderColor = coin.quickRiskScore !== undefined
+                        ? coin.quickRiskScore >= 70 ? 'border-l-4 border-l-red-600'
+                        : coin.quickRiskScore >= 50 ? 'border-l-4 border-l-amber-500'
+                        : 'border-l-4 border-l-emerald-500'
+                        : 'border-l-4 border-l-transparent';
+                      return (
                       <div
                         key={coin.id}
                         onClick={() => analyzeCoin(coin)}
-                        className="px-8 py-5 hover:bg-zinc-800/70 transition flex items-center gap-6 cursor-pointer group"
+                        className={`px-8 py-5 hover:bg-zinc-800/70 transition flex items-center gap-6 cursor-pointer group ${borderColor}`}
                       >
                         <img src={coin.image} alt="" className="w-9 h-9 rounded-2xl object-cover ring-1 ring-offset-2 ring-offset-zinc-900 ring-zinc-700" />
 
@@ -376,12 +500,23 @@ export function App() {
                             <div className="text-xs font-mono text-zinc-500">{coin.symbol}</div>
                             {coin.age < 2 && <div className="px-2 py-px text-[10px] bg-orange-500 text-black rounded font-bold">NEW</div>}
                             {coin.isGraduated && <div className="px-2 py-px text-[10px] bg-purple-600 text-white rounded">GRAD</div>}
-                            {coin.isKingOfHill && <div className="px-2 py-px text-[10px] bg-yellow-500 text-black rounded">👑 KING</div>}
+                            {coin.isKingOfHill && <div className="px-2 py-px text-[10px] bg-yellow-500 text-black rounded">KING</div>}
                             {coin.quickRiskScore !== undefined && (
                               <div className={`px-2 py-px text-[10px] rounded font-mono ${coin.quickRiskScore >= 60 ? 'bg-red-900 text-red-300' : coin.quickRiskScore >= 40 ? 'bg-amber-900 text-amber-300' : 'bg-emerald-900 text-emerald-300'}`}>
                                 R{coin.quickRiskScore}
                               </div>
                             )}
+                            {coin.volume5m > 0 && (
+                              <div className="px-2 py-px text-[10px] bg-zinc-800 text-zinc-400 rounded font-mono">
+                                V:${coin.volume5m >= 1000 ? `${(coin.volume5m / 1000).toFixed(0)}k` : coin.volume5m.toFixed(0)}
+                              </div>
+                            )}
+                            {/* Social presence dots */}
+                            <div className="flex items-center gap-1">
+                              <div className={`w-1.5 h-1.5 rounded-full ${coin.twitter ? 'bg-sky-400' : 'bg-zinc-700'}`} title={coin.twitter ? 'Twitter' : 'No Twitter'} />
+                              <div className={`w-1.5 h-1.5 rounded-full ${coin.telegram ? 'bg-blue-400' : 'bg-zinc-700'}`} title={coin.telegram ? 'Telegram' : 'No Telegram'} />
+                              <div className={`w-1.5 h-1.5 rounded-full ${coin.website ? 'bg-emerald-400' : 'bg-zinc-700'}`} title={coin.website ? 'Website' : 'No Website'} />
+                            </div>
                           </div>
                           <div className="text-xs text-zinc-500 font-mono">{coin.address.slice(0, 11)}...</div>
                         </div>
@@ -389,7 +524,7 @@ export function App() {
                         <div className="text-right w-20">
                           <div className="text-xs text-zinc-400">AGE</div>
                           <div className={`font-mono text-sm ${coin.age < 5 ? 'text-orange-400' : 'text-zinc-300'}`}>
-                            {coin.age < 1 ? coin.age.toFixed(1) : Math.floor(coin.age)}m
+                            {formatAge(coin.age)}
                           </div>
                         </div>
 
@@ -415,7 +550,7 @@ export function App() {
                           <Copy className="w-3 h-3" /> ANALYZE
                         </button>
                       </div>
-                    ))}
+                    ); })}
                   </div>
                 </div>
 
@@ -498,7 +633,7 @@ export function App() {
                       <div className="font-mono text-xs text-zinc-500 mt-1">{selectedCoin.address}</div>
                     </div>
                     <div className="text-right">
-                      <div className="text-2xl font-semibold text-emerald-400">${selectedCoin.price}</div>
+                      <div className="text-2xl font-semibold text-emerald-400">{fmtPrice(selectedCoin.price)}</div>
                       <div className="text-[10px] text-zinc-500 uppercase tracking-widest">Current Price</div>
                     </div>
                   </div>
@@ -657,6 +792,15 @@ export function App() {
                           coinName={selectedCoin.name}
                         />
                       </div>
+                      {riskResult && riskFeatures && !riskLoading && (
+                        <TradeSuggestionPanel
+                          result={riskResult}
+                          features={riskFeatures}
+                          currentPrice={selectedCoin.price}
+                          currentMcap={selectedCoin.mc}
+                          priceHistory={selectedCoin.priceHistory}
+                        />
+                      )}
                     </div>
                   </div>
                 </div>
@@ -664,47 +808,188 @@ export function App() {
             </div>
           )}
 
-          {activeTab === 'portfolio' && (
-            <div>
-              <h1 className="text-4xl font-semibold tracking-tighter mb-2">Portfolio</h1>
-              <p className="text-zinc-400 mb-8">Your active Solana positions</p>
+          {activeTab === 'portfolio' && (() => {
+            const openTrades = trades.filter(t => !t.status || t.status === 'open');
+            const totalInvested = openTrades.reduce((s, t) => s + t.amountSol, 0);
+            const totalCurrentValue = openTrades.reduce((s, t) => {
+              const gain = (t.pnl / 100) * t.amountSol;
+              return s + t.amountSol + gain;
+            }, 0);
+            const totalPnlPct = totalInvested > 0
+              ? ((totalCurrentValue - totalInvested) / totalInvested) * 100
+              : 0;
 
-              <div className="bg-zinc-900 rounded-3xl p-8">
-                {trades.length > 0 ? (
-                  <div className="space-y-4">
-                    {trades.map(trade => (
-                      <div key={trade.id} className="flex items-center justify-between bg-zinc-950 px-7 py-6 rounded-2xl">
-                        <div className="flex items-center gap-5">
-                          <div className="text-2xl">🪙</div>
-                          <div>
-                            <div>{trade.coinName}</div>
-                            <div className="text-xs text-zinc-500">0.1 SOL • {trade.timestamp.toLocaleTimeString()}</div>
-                          </div>
-                        </div>
+            const importedOpen   = importedTrades.filter(t => t.type === 'buy');
+            const importedClosed = importedTrades.filter(t => t.type === 'closed' || t.type === 'sell');
+            const syncedCount    = importedTrades.filter(t => t.learningSynced).length;
 
-                        <div className="text-right">
-                          <div className={`font-mono text-xl ${trade.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                            {trade.pnl >= 0 ? '+' : ''}{trade.pnl}%
-                          </div>
-                          <div className="text-xs text-zinc-400">PNL</div>
-                        </div>
-
-                        <div>
-                          <div className="text-xs bg-zinc-800 px-6 py-3 rounded-3xl">0.1 SOL</div>
-                        </div>
-                      </div>
-                    ))}
+            return (
+              <div>
+                {/* Header row with Import button */}
+                <div className="flex items-end justify-between mb-2">
+                  <div>
+                    <h1 className="text-4xl font-semibold tracking-tighter">Portfolio</h1>
+                    <p className="text-zinc-400">Simulated positions + imported Axiom trades</p>
                   </div>
-                ) : (
-                  <div className="h-96 flex flex-col items-center justify-center text-center">
-                    <Target className="mx-auto text-zinc-600 w-16 h-16 mb-6" />
-                    <p className="text-xl text-zinc-400">No active positions</p>
-                    <p className="text-sm text-zinc-500 mt-3 max-w-xs">Your quick buys and limit orders will appear here</p>
+                  <button
+                    onClick={() => setShowImportModal(true)}
+                    className="flex items-center gap-2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded-2xl text-sm transition"
+                  >
+                    <Upload className="w-4 h-4" />
+                    Import Trades
+                  </button>
+                </div>
+
+                {/* AI learning banner */}
+                {importedTrades.length > 0 && (
+                  <div className="flex items-center gap-3 bg-purple-950/40 border border-purple-800/40 rounded-2xl px-5 py-3 mb-5 text-sm">
+                    <Brain className="w-4 h-4 text-purple-400 shrink-0" />
+                    <span className="text-purple-300">
+                      {importedTrades.length} imported trades ·{' '}
+                      <span className="text-emerald-400">{syncedCount} outcomes fed to AI</span>
+                      {importedOpen.length > 0 && <span className="text-zinc-400"> · {importedOpen.length} open</span>}
+                      {importedClosed.length > 0 && <span className="text-zinc-400"> · {importedClosed.length} closed</span>}
+                    </span>
+                  </div>
+                )}
+
+                {/* Summary bar */}
+                {openTrades.length > 0 && (
+                  <div className="grid grid-cols-3 gap-4 mb-6">
+                    <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                      <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Open Positions</div>
+                      <div className="text-2xl font-semibold">{openTrades.length}</div>
+                    </div>
+                    <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                      <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Total Invested</div>
+                      <div className="text-2xl font-semibold">{totalInvested.toFixed(2)} SOL</div>
+                    </div>
+                    <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                      <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Total P&L</div>
+                      <div className={`text-2xl font-semibold ${totalPnlPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                        {totalPnlPct >= 0 ? '+' : ''}{totalPnlPct.toFixed(1)}%
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Simulated open positions */}
+                <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800 mb-6">
+                  <div className="text-xs text-zinc-500 uppercase tracking-widest mb-4">Simulated Positions</div>
+                  {openTrades.length > 0 ? (
+                    <div className="space-y-3">
+                      {openTrades.map(trade => {
+                        const currentValue = trade.amountSol * (1 + trade.pnl / 100);
+                        return (
+                          <div key={trade.id} className="bg-zinc-950 rounded-2xl px-6 py-5">
+                            <div className="flex items-center gap-4">
+                              <div className="text-xl">🪙</div>
+                              <div className="flex-1">
+                                <div className="font-medium">{trade.coinName}</div>
+                                <div className="text-xs text-zinc-500 font-mono mt-0.5">
+                                  Entry: ${trade.entryPrice < 0.001 ? trade.entryPrice.toExponential(2) : trade.entryPrice.toFixed(6)}
+                                  {' · '}
+                                  Current: ${trade.currentPrice < 0.001 ? trade.currentPrice.toExponential(2) : trade.currentPrice.toFixed(6)}
+                                </div>
+                              </div>
+                              <div className="text-right">
+                                <div className={`font-mono text-lg font-semibold ${trade.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                                  {trade.pnl >= 0 ? '+' : ''}{trade.pnl.toFixed(1)}%
+                                </div>
+                                <div className="text-xs text-zinc-500">{currentValue.toFixed(3)} SOL</div>
+                              </div>
+                              <button
+                                onClick={() => closePosition(trade.id)}
+                                className="ml-2 px-4 py-2 text-xs bg-zinc-800 hover:bg-red-900 hover:text-red-300 rounded-xl transition"
+                              >
+                                Close
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="h-32 flex flex-col items-center justify-center text-center">
+                      <Target className="mx-auto text-zinc-600 w-10 h-10 mb-3" />
+                      <p className="text-sm text-zinc-500">No simulated positions. Simulate a buy from the Coin Analysis tab.</p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Imported trades */}
+                {importedTrades.length > 0 && (
+                  <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800">
+                    <div className="flex items-center justify-between mb-4">
+                      <div className="text-xs text-zinc-500 uppercase tracking-widest">Imported Trades</div>
+                      <button
+                        onClick={() => {
+                          if (confirm(`Remove all ${importedTrades.length} imported trades?`)) {
+                            setImportedTrades([]);
+                            saveImportedTrades([]);
+                          }
+                        }}
+                        className="text-xs text-zinc-600 hover:text-red-400 transition"
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                    <div className="space-y-2">
+                      {importedTrades.slice().reverse().slice(0, 50).map(t => (
+                        <div key={t.id} className="bg-zinc-950 rounded-2xl px-5 py-3.5 flex items-center gap-4">
+                          <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                            t.type === 'buy'    ? 'bg-emerald-900/50 text-emerald-400' :
+                            t.type === 'sell'   ? 'bg-orange-900/50 text-orange-400'  :
+                            t.type === 'closed' ? 'bg-blue-900/50 text-blue-400'      :
+                            'bg-zinc-800 text-zinc-400'
+                          }`}>
+                            {t.type.toUpperCase()}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            <div className="font-medium text-sm truncate">{t.tokenName}</div>
+                            <div className="text-[10px] text-zinc-600 font-mono">{new Date(t.timestamp).toLocaleDateString()}</div>
+                          </div>
+                          <div className="text-sm font-mono text-zinc-400">{t.amountSol.toFixed(3)} SOL</div>
+                          {t.pnlPct !== undefined ? (
+                            <div className={`text-sm font-mono font-semibold ${t.pnlPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                              {t.pnlPct >= 0 ? '+' : ''}{t.pnlPct.toFixed(1)}%
+                            </div>
+                          ) : (
+                            <div className="text-sm text-zinc-600">—</div>
+                          )}
+                          {t.learningSynced && (
+                            <div className="text-[10px] text-purple-400 bg-purple-900/30 px-2 py-0.5 rounded-full">AI ✓</div>
+                          )}
+                        </div>
+                      ))}
+                      {importedTrades.length > 50 && (
+                        <p className="text-xs text-zinc-600 text-center pt-2">
+                          Showing 50 of {importedTrades.length} imported trades
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Empty state when no imported trades and no simulated */}
+                {importedTrades.length === 0 && openTrades.length === 0 && (
+                  <div className="bg-zinc-900 rounded-3xl p-10 border border-zinc-800 text-center">
+                    <Upload className="mx-auto text-zinc-600 w-12 h-12 mb-4" />
+                    <p className="text-zinc-400 font-medium mb-1">Import your Axiom trades</p>
+                    <p className="text-sm text-zinc-600 max-w-sm mx-auto mb-5">
+                      Upload a CSV from Axiom or scan your wallet. Closed trades automatically teach the AI your personal win/loss patterns.
+                    </p>
+                    <button
+                      onClick={() => setShowImportModal(true)}
+                      className="px-6 py-2.5 bg-purple-700 hover:bg-purple-600 rounded-2xl text-sm font-medium transition"
+                    >
+                      Import Trades
+                    </button>
                   </div>
                 )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {activeTab === 'trades' && (
             <div>
@@ -941,6 +1226,89 @@ export function App() {
                   </div>
                 </div>
 
+                {/* ML Backend panel */}
+                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mb-6">
+                  <div className="flex items-center justify-between mb-4">
+                    <div>
+                      <div className="text-xs uppercase tracking-widest text-zinc-500">ML Backend</div>
+                      <div className="flex items-center gap-2 mt-1">
+                        <div className={`w-2 h-2 rounded-full ${backendOnline === null ? 'bg-zinc-600 animate-pulse' : backendOnline ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
+                        <span className="text-sm text-zinc-300">
+                          {backendOnline === null ? 'Checking…' : backendOnline ? 'Connected' : 'Offline — run uvicorn backend.main:app'}
+                        </span>
+                      </div>
+                    </div>
+                    {backendOnline && (
+                      <button
+                        onClick={async () => {
+                          if (mlTraining) return;
+                          setMlTraining(true);
+                          const status = await triggerBackendTrain();
+                          setBackendStatus(status);
+                          setMlTraining(false);
+                        }}
+                        disabled={mlTraining}
+                        className={`px-5 py-2.5 rounded-2xl text-sm font-medium transition ${mlTraining ? 'bg-indigo-900 text-indigo-400 cursor-wait' : 'bg-indigo-700 hover:bg-indigo-600 text-white'}`}
+                      >
+                        {mlTraining ? 'Training…' : 'Train ML Model'}
+                      </button>
+                    )}
+                  </div>
+
+                  {backendOnline && backendStatus && (
+                    <div className="grid grid-cols-4 gap-4 text-center text-sm mt-2">
+                      <div>
+                        <div className={`text-xl font-semibold ${backendStatus.isTrained ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                          {backendStatus.isTrained ? 'Active' : 'Untrained'}
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-0.5">XGBoost model</div>
+                      </div>
+                      <div>
+                        <div className="text-xl font-semibold text-white">{backendStatus.trainingSamples}</div>
+                        <div className="text-xs text-zinc-500 mt-0.5">Training samples</div>
+                      </div>
+                      <div>
+                        <div className="text-xl font-semibold text-white">
+                          {backendStatus.accuracyEstimate != null ? `${(backendStatus.accuracyEstimate * 100).toFixed(0)}%` : '—'}
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-0.5">ROC-AUC (CV)</div>
+                      </div>
+                      <div>
+                        <div className="text-xl font-semibold text-white">
+                          {backendStatus.isTrained ? `${(backendStatus.badOutcomeRate * 100).toFixed(0)}%` : '—'}
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-0.5">Bad outcome rate</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {backendOnline && backendStatus?.isTrained && backendStatus.featureImportance && (
+                    <div className="mt-4 pt-4 border-t border-zinc-800">
+                      <div className="text-[10px] uppercase tracking-widest text-zinc-500 mb-2">Top Feature Importances</div>
+                      <div className="space-y-1.5">
+                        {Object.entries(backendStatus.featureImportance).slice(0, 6).map(([name, imp]) => (
+                          <div key={name}>
+                            <div className="flex justify-between text-[10px] mb-0.5">
+                              <span className="text-zinc-400">{name.replace(/_/g, ' ')}</span>
+                              <span className="text-zinc-500 font-mono">{(imp * 100).toFixed(1)}%</span>
+                            </div>
+                            <div className="h-1 bg-zinc-800 rounded-full overflow-hidden">
+                              <div className="h-full bg-indigo-500 rounded-full" style={{ width: `${imp * 100}%` }} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {!backendOnline && backendOnline !== null && (
+                    <div className="text-xs text-zinc-600 mt-2">
+                      Start the backend to enable XGBoost ML predictions blended with rule-based scores.
+                      Needs ≥20 labeled outcomes to train.
+                    </div>
+                  )}
+                </div>
+
                 {/* Stats row */}
                 <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6">
                   <div className="grid grid-cols-4 gap-4 text-center text-sm">
@@ -983,6 +1351,14 @@ export function App() {
           <div>POWERED BY PUMP.FUN + PUMPPORTAL + PHANTOM</div>
         </div>
       </div>
+
+      {/* Trade Import Modal */}
+      {showImportModal && (
+        <TradeImportModal
+          onClose={() => setShowImportModal(false)}
+          onImport={handleImportTrades}
+        />
+      )}
 
       {/* Detail Modal */}
       {showModal && (

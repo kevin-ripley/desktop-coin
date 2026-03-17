@@ -1,5 +1,6 @@
-import { PublicKey } from '@solana/web3.js';
+import { Connection, PublicKey } from '@solana/web3.js';
 import { heliusConnection, getTokenHolderCount } from '../services/heliusService';
+import { checkLpLock } from '../services/raydiumService';
 import type { EngineFeatures } from './types';
 
 /**
@@ -10,13 +11,13 @@ import type { EngineFeatures } from './types';
  *   - Token supply & mint authority status
  *   - Top token account holders (for top10 %, dev hold %)
  *   - Freeze authority status
- *
- * Note: LP lock analysis requires the Raydium pool address (raydiumPool
- * on the Coin object). Implemented in Phase 1.2 once coins start graduating.
+ *   - LP lock status (if raydiumPool address provided — graduated coins only)
+ *   - Dev wallet cluster (early buyer wallets summed against holder list)
  */
 export async function enrichFeaturesOnChain(
   mintAddress: string,
   feats: EngineFeatures,
+  raydiumPool?: string | null,
 ): Promise<EngineFeatures> {
   const mint = new PublicKey(mintAddress);
 
@@ -43,11 +44,45 @@ export async function enrichFeaturesOnChain(
       ? (top10Amount / totalSupply) * 100
       : null;
 
-    // Largest single holder as dev proxy (heuristic — improve with wallet clustering later)
+    // Largest single holder as dev proxy (base heuristic)
     const largestHolder = accounts[0];
-    const devHoldPct = largestHolder && totalSupply > 0
+    const singleHolderPct = largestHolder && totalSupply > 0
       ? (Number(largestHolder.amount) / totalSupply) * 100
       : null;
+
+    // Dev wallet clustering: get early buyer wallets and sum their holdings
+    let devHoldPct = singleHolderPct;
+    try {
+      const earlyBuyers = await getEarlyBuyerWallets(mintAddress, heliusConnection);
+      if (earlyBuyers.size > 0 && totalSupply > 0) {
+        let clusterAmount = 0;
+        for (const account of accounts.slice(0, 20)) {
+          const parsed = await heliusConnection.getParsedAccountInfo(new PublicKey(account.address));
+          const owner = (parsed.value?.data as any)?.parsed?.info?.owner as string | undefined;
+          if (owner && earlyBuyers.has(owner)) {
+            clusterAmount += Number(account.amount);
+          }
+        }
+        const clusterPct = (clusterAmount / totalSupply) * 100;
+        // Use the higher of single-holder proxy or cluster total
+        devHoldPct = Math.max(singleHolderPct ?? 0, clusterPct) || singleHolderPct;
+      }
+    } catch {
+      // Fall back to single-holder proxy — non-critical
+    }
+
+    // LP lock check (only for graduated coins with a known Raydium pool)
+    let lpLocked: boolean | null = null;
+    let lpOwnedByDev: boolean | null = null;
+    if (raydiumPool) {
+      try {
+        const lpResult = await checkLpLock(raydiumPool, heliusConnection);
+        lpLocked = lpResult.lpLocked;
+        lpOwnedByDev = lpResult.lpOwnedByDev;
+      } catch {
+        // Non-critical — leave as null
+      }
+    }
 
     return {
       ...feats,
@@ -56,11 +91,44 @@ export async function enrichFeaturesOnChain(
       top10HolderPct,
       devHoldPct,
       holderCount,
-      lpLocked: null,        // TODO: check Raydium pool when raydiumPool address available
-      lpOwnedByDev: null,    // TODO: same
+      lpLocked,
+      lpOwnedByDev,
     };
   } catch {
     // Return original features if RPC fails — non-critical
     return feats;
+  }
+}
+
+/**
+ * Collect the wallets that were the fee-payers for the first 3 minutes of
+ * transactions on this token mint. These are likely insider / dev wallets.
+ */
+async function getEarlyBuyerWallets(
+  mintAddress: string,
+  connection: Connection,
+): Promise<Set<string>> {
+  try {
+    const mint = new PublicKey(mintAddress);
+    const sigs = await connection.getSignaturesForAddress(mint, { limit: 30 });
+    if (sigs.length === 0) return new Set();
+
+    const firstSigTime = sigs[sigs.length - 1].blockTime ?? 0;
+    const cutoff = firstSigTime + 3 * 60; // first 3 minutes
+
+    const earlyBuyers = new Set<string>();
+    for (const sig of sigs) {
+      if ((sig.blockTime ?? 0) > cutoff) continue;
+      try {
+        const tx = await connection.getParsedTransaction(sig.signature, {
+          maxSupportedTransactionVersion: 0,
+        });
+        const feePayer = tx?.transaction?.message?.accountKeys?.[0]?.pubkey?.toBase58();
+        if (feePayer) earlyBuyers.add(feePayer);
+      } catch { /* skip individual tx errors */ }
+    }
+    return earlyBuyers;
+  } catch {
+    return new Set();
   }
 }

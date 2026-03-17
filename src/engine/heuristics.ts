@@ -41,14 +41,28 @@ export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
       severity: 'high',
       details: `Top 10 wallets control ${feats.top10HolderPct.toFixed(1)}% of supply — concentrated dumps are likely.`,
     });
+  } else if (feats.top10HolderPct !== null && feats.top10HolderPct > 40) {
+    flags.push({
+      code: 'TOP10_ELEVATED',
+      label: 'Elevated whale concentration',
+      severity: 'medium',
+      details: `Top 10 wallets hold ${feats.top10HolderPct.toFixed(1)}% of supply — above healthy levels, monitor for dump events.`,
+    });
   }
 
-  if (feats.devHoldPct !== null && feats.devHoldPct > 20) {
+  if (feats.devHoldPct !== null && feats.devHoldPct > 25) {
     flags.push({
       code: 'DEV_HOLD_HIGH',
-      label: 'Large dev / insider holdings',
+      label: 'Very large dev / insider holdings',
+      severity: 'high',
+      details: `Dev-associated wallets hold ${feats.devHoldPct.toFixed(1)}% of supply — extreme exit risk on any volume spike.`,
+    });
+  } else if (feats.devHoldPct !== null && feats.devHoldPct > 10) {
+    flags.push({
+      code: 'DEV_HOLD_ELEVATED',
+      label: 'Elevated dev / insider holdings',
       severity: 'medium',
-      details: `Dev-associated wallets hold ${feats.devHoldPct.toFixed(1)}% of supply. Watch for sell pressure into volume spikes.`,
+      details: `Dev-associated wallets hold ${feats.devHoldPct.toFixed(1)}% of supply. Watch for sell pressure into pumps.`,
     });
   }
 
@@ -76,7 +90,24 @@ export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
 
   // ── Volume manipulation ──────────────────────────────────────────────────
 
-  if (feats.botVolumeRatio !== null && feats.botVolumeRatio > 0.7) {
+  if (feats.holderCount !== null && feats.holderCount < 50) {
+    flags.push({
+      code: 'LOW_HOLDER_COUNT',
+      label: 'Very few unique holders',
+      severity: 'medium',
+      details: `Only ${feats.holderCount} unique holders — token distribution is dangerously narrow. A few exits will collapse price.`,
+    });
+  }
+
+  if (feats.botVolumeRatio !== null && feats.botVolumeRatio > 0.85) {
+    // Extreme case: near-total sniper/bot dominance
+    flags.push({
+      code: 'SNIPER_DOMINATED',
+      label: 'Sniper / bot dominated volume',
+      severity: 'high',
+      details: `${(feats.botVolumeRatio * 100).toFixed(0)}% of volume is bots or snipers — near-zero organic demand.`,
+    });
+  } else if (feats.botVolumeRatio !== null && feats.botVolumeRatio > 0.7) {
     flags.push({
       code: 'BOT_DOMINATED_VOLUME',
       label: 'Volume appears bot-dominated',
@@ -115,12 +146,13 @@ export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
   // ── Graduation / bonding curve signals ───────────────────────────────────
   // A coin still on the bonding curve (not graduated) has limited on-chain risk
   // visibility since LP hasn't been created yet — flag data incompleteness.
-  if (!feats.isGraduated && feats.ageMinutes > 120) {
+  if (!feats.isGraduated && feats.ageMinutes > 30) {
+    const severity = feats.ageMinutes > 90 ? 'high' : 'medium';
     flags.push({
       code: 'STALLED_ON_BONDING_CURVE',
-      label: 'Over 2h old, still on bonding curve',
-      severity: 'medium',
-      details: 'Did not graduate to Raydium within 2 hours — suggests low organic demand.',
+      label: feats.ageMinutes > 90 ? 'Over 90 min old, still on bonding curve' : 'Over 30 min old, still on bonding curve',
+      severity,
+      details: `${Math.round(feats.ageMinutes)} min old and has not graduated to Raydium — organic demand is likely exhausted.`,
     });
   }
 

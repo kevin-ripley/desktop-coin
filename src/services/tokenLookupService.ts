@@ -27,6 +27,7 @@ interface DexPair {
   pairAddress: string;
   baseToken: { address: string; name: string; symbol: string };
   priceUsd?: string;
+  priceChange?: { m5?: number; h1?: number; h6?: number; h24?: number };
   volume?: { m5?: number; h1?: number; h24?: number };
   liquidity?: { usd?: number };
   fdv?: number;
@@ -37,6 +38,40 @@ interface DexPair {
     websites?: { label: string; url: string }[];
     socials?: { type: string; url: string }[];
   };
+}
+
+/**
+ * Build a price history timeline from DexScreener priceChange data.
+ * Gives the chart meaningful shape when we only have a snapshot (CA lookup).
+ * Points: -24h → -6h → -1h → -5m → now
+ */
+function buildPriceHistoryFromChanges(
+  currentPrice: number,
+  changes: { m5?: number; h1?: number; h6?: number; h24?: number },
+): { time: string; price: number }[] {
+  if (currentPrice <= 0) return [{ time: 'now', price: 0 }];
+
+  const points: { time: string; price: number }[] = [];
+
+  // Work backwards: price N periods ago = currentPrice / (1 + pct/100)
+  const add = (label: string, pct: number | undefined) => {
+    if (pct == null || !isFinite(pct)) return;
+    const pastPrice = currentPrice / (1 + pct / 100);
+    if (pastPrice > 0) points.push({ time: label, price: pastPrice });
+  };
+
+  add('-24h', changes.h24);
+  add('-6h',  changes.h6);
+  add('-1h',  changes.h1);
+  add('-5m',  changes.m5);
+
+  // Always include the current snapshot as the last point
+  points.push({ time: 'now', price: currentPrice });
+
+  // Deduplicate — drop points with the same price as adjacent (flat line = no data)
+  return points.filter((pt, i) =>
+    i === 0 || Math.abs(pt.price - points[i - 1].price) / points[i - 1].price > 0.0001
+  );
 }
 
 async function fetchDexScreener(mintAddress: string): Promise<DexPair | null> {
@@ -206,7 +241,7 @@ export async function lookupTokenByMint(mintAddress: string): Promise<Coin | nul
       sniperHold:   -1,
       isBundled:    false,
       image:        pair.info?.imageUrl ?? `https://api.dicebear.com/7.x/identicon/svg?seed=${mintAddress}`,
-      priceHistory: [{ time: '0m', price }],
+      priceHistory: buildPriceHistoryFromChanges(price, pair.priceChange ?? {}),
       description:  '',
       createdTimestamp: pair.pairCreatedAt ?? undefined,
       isGraduated:  pair.dexId !== 'pumpfun',  // if it's on raydium/orca it has graduated

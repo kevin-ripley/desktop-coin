@@ -219,6 +219,12 @@ export const RiskAnalysisPanel: React.FC<Props> = ({
               <button
                 key={o}
                 onClick={() => handleOutcome(o)}
+                title={
+                  o === 'rugged'    ? 'Intentional exit — LP pulled, dev dumped, near-total loss' :
+                  o === 'collapsed' ? 'Organic death — faded or abandoned, significant loss' :
+                  o === 'held'      ? 'Coin survived — maintaining a solid MC, stable to moderate gains' :
+                  'Rare — consistently and constantly exploding higher in MC'
+                }
                 className={`py-2 rounded-lg text-[10px] font-semibold uppercase tracking-wide border transition hover:opacity-90
                   ${o === 'rugged'    ? 'border-red-800    text-red-400    hover:bg-red-950' : ''}
                   ${o === 'collapsed' ? 'border-orange-800 text-orange-400 hover:bg-orange-950' : ''}
@@ -232,8 +238,8 @@ export const RiskAnalysisPanel: React.FC<Props> = ({
           </div>
         )}
 
-        <div className="text-[10px] text-zinc-700 mt-2 leading-relaxed">
-          Recording outcomes trains the model to improve future predictions.
+        <div className="text-[10px] text-zinc-600 mt-2 leading-relaxed">
+          <span className="text-red-500">Rugged</span> = intentional exit · <span className="text-orange-500">Collapsed</span> = organic death · <span className="text-blue-400">Held</span> = stable MC · <span className="text-emerald-400">Pumped</span> = rare, sustained explosion
         </div>
       </div>
 

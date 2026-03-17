@@ -1,4 +1,5 @@
 import type { RiskScores, RiskFlag, EngineFeatures, ExplanationResult } from './types';
+import { buildGroundTruthDocument, factCheckNarrative } from './factCheck';
 
 const DISCLAIMER =
   'This analysis is experimental research only and is not financial advice. ' +
@@ -75,16 +76,23 @@ export async function enrichWithOllama(
   templateResult: ExplanationResult,
   scores: RiskScores,
   flags: RiskFlag[],
+  feats: EngineFeatures,
 ): Promise<ExplanationResult | null> {
   const OLLAMA_URL = 'http://localhost:11434/api/generate';
 
+  // Build the ground truth document upfront — used both to anchor the LLM
+  // prompt and as the fact-check reference for bespoke-minicheck
+  const groundTruth = buildGroundTruthDocument(feats, flags);
+
   const prompt = `You are a crypto risk analyst. Summarize this pump.fun memecoin risk analysis in 2-3 sentences.
-Be factual, reference specific risks, and end with a disclaimer that this is not financial advice.
+Only state facts that are present in the data below. Do not invent or assume any information not listed.
+End with a disclaimer that this is not financial advice.
+
+Verified on-chain data:
+${groundTruth}
 
 Risk score: ${scores.overallRiskScore}/100
 Category: ${scores.overallRiskScore > 75 ? 'High Risk' : scores.overallRiskScore > 50 ? 'Medium Risk' : 'Lower Risk'}
-Key flags: ${flags.slice(0, 3).map(f => f.label).join(', ') || 'None detected'}
-Positive signals: ${templateResult.positiveSignals.slice(0, 2).join(', ') || 'None'}
 
 Write 2-3 sentences only. No bullet points. Start directly with the analysis.`;
 
@@ -96,7 +104,7 @@ Write 2-3 sentences only. No bullet points. Start directly with the analysis.`;
         model: 'llama3.2',
         prompt,
         stream: false,
-        options: { temperature: 0.3, num_predict: 150 },
+        options: { temperature: 0.2, num_predict: 150 },
       }),
       signal: AbortSignal.timeout(8_000),
     });
@@ -104,12 +112,25 @@ Write 2-3 sentences only. No bullet points. Start directly with the analysis.`;
     if (!res.ok) return null;
     const data = await res.json();
     const ollamaSummary = data?.response?.trim();
-
     if (!ollamaSummary) return null;
+
+    // ── bespoke-minicheck fact-check ─────────────────────────────────────
+    // Verify each sentence of the LLM output against our ground truth.
+    // Sentences not supported by the actual on-chain data are removed.
+    const { filtered, removedCount, available } = await factCheckNarrative(
+      ollamaSummary,
+      groundTruth,
+    );
+
+    // Append a small indicator when fact-checking ran and caught something
+    const checkedSummary =
+      available && removedCount > 0
+        ? `${filtered} [${removedCount} unverifiable claim${removedCount > 1 ? 's' : ''} removed by fact-check]`
+        : filtered;
 
     return {
       ...templateResult,
-      summary: ollamaSummary,
+      summary: checkedSummary,
     };
   } catch {
     return null; // Ollama not running — use template silently

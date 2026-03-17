@@ -61,6 +61,14 @@ export interface EngineFeatures {
   // DexScreener market signals
   dexBoostActive: boolean | null;    // developer paid for DexScreener boost — positive signal
   priorLaunchMaxMcap: number | null; // highest MC ($) reached by a prior launch with same symbol
+
+  // Technical / multi-timeframe signals (populated by dexScreenerService)
+  priceChangeM5:  number | null;  // % price change in last 5 minutes
+  priceChangeH1:  number | null;  // % price change in last 1 hour (signed, not abs)
+  priceChangeH6:  number | null;  // % price change in last 6 hours
+  buyPressureH1:  number | null;  // buys / (buys + sells) in h1 window, 0–1
+  volumeH1usd:    number | null;  // USD trading volume in the last 1 hour
+  volumeH6usd:    number | null;  // USD trading volume in the last 6 hours (estimated)
 }
 
 // ── Engine output ─────────────────────────────────────────────────────────

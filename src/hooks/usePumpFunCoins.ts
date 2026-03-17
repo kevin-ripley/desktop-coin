@@ -12,7 +12,7 @@
  * Age ticker: every 10 s recalculates age from stored createdTimestamp.
  */
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import type { Coin } from '../App';
 import {
   PumpPortalNewToken,
@@ -24,6 +24,8 @@ import {
 } from '../services/pumpFunService';
 import { scoreToken, coinToFeatures } from '../engine';
 import { addToReviewQueue } from '../engine/autoTrainer';
+
+const REFRESH_INTERVAL_S = 15; // seconds between DexScreener MC refreshes
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -90,9 +92,11 @@ function portalTokenToCoin(token: PumpPortalNewToken, solPrice: number): Coin {
 
 export interface UsePumpFunCoinsResult {
   coins: Coin[];
-  isLoading: boolean;   // true while the WebSocket is still connecting
+  isLoading: boolean;       // true while the WebSocket is still connecting
   error: string | null;
   wsConnected: boolean;
+  refreshCountdown: number; // seconds until next auto-refresh (15 → 0)
+  forceRefresh: () => void; // trigger an immediate DexScreener MC refresh
 }
 
 export function usePumpFunCoins(): UsePumpFunCoinsResult {
@@ -100,6 +104,7 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [refreshCountdown, setRefreshCountdown] = useState(REFRESH_INTERVAL_S);
 
   // Shared SOL price — updated every 5 min, used synchronously in WS handler
   const solPriceRef = useRef<number>(0);
@@ -112,6 +117,10 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
 
   // subscribeMint is returned by subscribeNewTokens; stored in ref so onToken can call it
   const subscribeMintRef = useRef<(mint: string) => void>(() => {});
+
+  // Mirror of coins state for async refresh (avoids stale closure)
+  const coinsRef = useRef<Coin[]>([]);
+  useEffect(() => { coinsRef.current = coins; }, [coins]);
 
   // ── 1. SOL price (CoinGecko — free, CORS-open) ───────────────────────────
   useEffect(() => {
@@ -245,5 +254,78 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
     return () => clearInterval(id);
   }, []);
 
-  return { coins, isLoading, error, wsConnected };
+  // ── 4. DexScreener MC refresh ─────────────────────────────────────────────
+  const refreshFromDex = useCallback(async () => {
+    const current = coinsRef.current;
+    if (current.length === 0) return;
+
+    // Batch up to 30 addresses (DexScreener limit per request)
+    const addresses = current.map((c) => c.address).slice(0, 30);
+    try {
+      const res = await fetch(
+        `https://api.dexscreener.com/latest/dex/tokens/${addresses.join(',')}`,
+        { signal: AbortSignal.timeout(8_000) },
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      const pairs = (data?.pairs ?? []) as {
+        chainId: string;
+        baseToken?: { address: string };
+        marketCap?: number;
+        fdv?: number;
+        priceUsd?: string;
+        liquidity?: { usd?: number };
+      }[];
+
+      // Build map: mint address → best Solana pair (highest liquidity)
+      const byMint = new Map<string, typeof pairs[0]>();
+      for (const p of pairs) {
+        if (p.chainId !== 'solana') continue;
+        const addr = p.baseToken?.address;
+        if (!addr) continue;
+        const existing = byMint.get(addr);
+        if (!existing || (p.liquidity?.usd ?? 0) > (existing.liquidity?.usd ?? 0)) {
+          byMint.set(addr, p);
+        }
+      }
+      if (byMint.size === 0) return;
+
+      setCoins((prev) =>
+        prev.map((c) => {
+          const pair = byMint.get(c.address);
+          if (!pair) return c;
+          const newMc    = pair.marketCap ?? pair.fdv ?? c.mc;
+          const newPrice = pair.priceUsd ? parseFloat(pair.priceUsd) || c.price : c.price;
+          if (newMc === c.mc && newPrice === c.price) return c;
+          return { ...c, mc: newMc, price: newPrice };
+        }),
+      );
+    } catch {
+      // Silent — WS trade events remain the primary price source
+    }
+  }, []);
+
+  // Countdown + auto-refresh every REFRESH_INTERVAL_S seconds
+  useEffect(() => {
+    let count = REFRESH_INTERVAL_S;
+    setRefreshCountdown(REFRESH_INTERVAL_S);
+
+    const id = setInterval(() => {
+      count--;
+      if (count <= 0) {
+        count = REFRESH_INTERVAL_S;
+        refreshFromDex();
+      }
+      setRefreshCountdown(count);
+    }, 1_000);
+
+    return () => clearInterval(id);
+  }, [refreshFromDex]);
+
+  const forceRefresh = useCallback(() => {
+    refreshFromDex();
+    setRefreshCountdown(REFRESH_INTERVAL_S);
+  }, [refreshFromDex]);
+
+  return { coins, isLoading, error, wsConnected, refreshCountdown, forceRefresh };
 }

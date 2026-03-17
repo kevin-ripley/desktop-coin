@@ -21,6 +21,7 @@ import type { Coin } from '../App';
 import { logAnalysis, recordOutcome, loadFeedback } from './feedback';
 import { scoreToken, coinToFeatures } from './scorer';
 import type { OutcomeLabel } from './feedback';
+import { syncFeedbackToBackend } from '../services/backendService';
 
 // ── Queue storage ──────────────────────────────────────────────────────────
 
@@ -84,27 +85,31 @@ interface DexSnapshot {
 }
 
 function deriveOutcome(pair: DexSnapshot | null): OutcomeLabel {
-  if (!pair) return 'collapsed'; // not found → never traded or already dead
+  // Not found on DexScreener = never graduated or completely dead
+  if (!pair) return 'collapsed';
 
-  const mcap         = pair.marketCap ?? pair.fdv ?? 0;
-  const vol24h       = pair.volume?.h24 ?? 0;
-  const priceChange  = pair.priceChange?.h24 ?? 0;
-  const liqUsd       = pair.liquidity?.usd ?? 0;
+  const mcap        = pair.marketCap ?? pair.fdv ?? 0;
+  const vol24h      = pair.volume?.h24 ?? 0;
+  const priceChange = pair.priceChange?.h24 ?? 0;
+  const liqUsd      = pair.liquidity?.usd ?? 0;
 
-  // Liquidity pulled + price crater = rug
+  // ── Rugged: liquidity was pulled AND price cratered ──────────────────────
+  // Intentional malicious exit — LP gone, holders left with nothing
   if (liqUsd < 50 && priceChange < -85) return 'rugged';
+  if (vol24h < 100 && priceChange < -85) return 'rugged'; // dead + cratered
 
-  // Essentially dead (no trading)
-  if (vol24h < 100) {
-    return priceChange < -85 ? 'rugged' : 'collapsed';
-  }
+  // ── Collapsed: organic death — nobody trading, price down significantly ──
+  // Coin faded naturally; team abandoned or demand exhausted
+  if (vol24h < 300)                        return 'collapsed';
+  if (priceChange < -50 && vol24h < 2_000) return 'collapsed';
 
-  // Still active — classify by size
-  if (mcap > 100_000 && vol24h > 10_000) return 'pumped';
-  if (mcap > 10_000  && vol24h > 500)    return 'held';
+  // ── Pumped: rare — genuinely and consistently exploding ──────────────────
+  // High bar by design: large MC + high volume + still appreciating
+  if (mcap > 500_000 && vol24h > 30_000 && priceChange > 0) return 'pumped';
 
-  // Some trading but price down significantly
-  if (priceChange < -70) return 'collapsed';
+  // ── Held: coin is alive and maintaining a solid MC ────────────────────────
+  // Stable to moderate gains — this is the normal "success" outcome
+  if (mcap > 8_000 && vol24h > 300) return 'held';
 
   return 'collapsed';
 }
@@ -230,6 +235,12 @@ export async function processReviewQueue(
 
   // Remove all processed entries (including skipped) from queue
   saveQueue(queue.filter((e) => !processedAddresses.includes(e.address)));
+
+  // Sync newly labeled entries to the backend so the ML model can train on them.
+  // Fire-and-forget — errors are handled inside syncFeedbackToBackend.
+  if (stats.newLabels > 0) {
+    syncFeedbackToBackend(loadFeedback()).catch(() => {});
+  }
 
   return stats;
 }

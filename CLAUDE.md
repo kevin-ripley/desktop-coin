@@ -2,67 +2,228 @@
 
 > Read this file first at the start of every session.
 > Keep it up to date as features are built.
-> For deep implementation detail, see `gemini_instructions.md`.
+> For deep implementation detail, see `ARCHITECTURE.md`.
 
 ---
 
 ## What This App Is
 
-A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun token launches in real time, scores each coin using an on-chain rule-based engine, and lets users look up any token by contract address to get a full risk analysis and record outcomes to train the model.
+A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun token launches in real time, scores each coin using an on-chain rule-based engine, lets users look up any token by contract address, records outcomes to train the model, and imports real trading history from Axiom CSV or on-chain wallet scan so the AI can learn from actual P&L.
 
-**Stack:** Vite + React + TypeScript + Tailwind CSS. No backend. Outputs a single HTML file via `vite-plugin-singlefile`.
+**Stack:** Vite + React + TypeScript + Tailwind CSS (frontend) + FastAPI + XGBoost + SQLite (optional ML backend). Frontend outputs a single HTML file via `vite-plugin-singlefile`.
 
 ---
 
-## Current State (as of 2026-03-17)
+## Current State (as of 2026-03-17, last updated 2026-03-17)
 
 ### Working Features
 
 | Feature | Status | Key Files |
 |---------|--------|-----------|
 | Live pump.fun token feed | ✅ | `src/hooks/usePumpFunCoins.ts`, `src/services/pumpFunService.ts` |
-| Live trade event subscription (volume5m, price, priceHistory) | ✅ | `src/services/pumpFunService.ts` → `subscribeNewTokens()` + `subscribeMint()` |
+| Live trade event subscription (volume5m, price, priceHistory) | ✅ | `src/services/pumpFunService.ts` |
 | SOL price (CoinGecko) | ✅ | `src/services/pumpFunService.ts` → `fetchSolPrice()` |
 | Token metadata (IPFS/Arweave, CORS-safe whitelist) | ✅ | `src/services/pumpFunService.ts` → `fetchTokenMetadata()` |
-| AI risk scoring engine | ✅ | `src/engine/` (all 8 files) |
+| AI risk scoring engine (17 heuristic flags, 3 independent probability scores) | ✅ | `src/engine/` (10 files) |
 | Adaptive learned weights (per-flag rug-rate multipliers) | ✅ | `src/engine/learner.ts` |
-| HIGH CONFIDENCE / ALL COINS filter toggle | ✅ | `src/App.tsx` → `showAllCoins` state |
+| HIGH CONFIDENCE / ALL COINS filter toggle (4-gate filter) | ✅ | `src/App.tsx` → `showAllCoins` state |
 | Risk score badge on each live coin (R##) | ✅ | `src/App.tsx` scanner list |
-| Dedicated Coin Analysis tab (full-width, main panel) | ✅ | `src/App.tsx` `analysis` tab |
+| Coin Analysis tab (full-width, main panel) | ✅ | `src/App.tsx` `analysis` tab |
 | Full AI analysis panel | ✅ | `src/components/RiskAnalysisPanel.tsx` |
-| On-chain metrics in Analysis tab (Dev Hold, Top 10 from RPC) | ✅ | `src/hooks/useRiskAnalysis.ts` → returns `features` |
+| On-chain metrics (Dev Hold, Top 10 from Helius RPC) | ✅ | `src/hooks/useRiskAnalysis.ts` |
 | Outcome recording (RUGGED / COLLAPSED / HELD / PUMPED) | ✅ | `src/components/RiskAnalysisPanel.tsx` + `src/engine/feedback.ts` |
 | Model correctness indicator (✓ / ✗) | ✅ | `src/engine/feedback.ts` → `wasModelCorrect()` |
-| AI Lab tab — dynamic version, per-flag reliability bars, retrain button | ✅ | `src/App.tsx` AI tab |
-| Export training data (JSON download) | ✅ | `src/App.tsx` AI Lab → Export Training Data button |
-| CA search field on Coin Analysis tab | ✅ | `src/App.tsx` analysis tab |
-| CA paste lookup (any pump.fun token by address) | ✅ | `src/services/tokenLookupService.ts` |
+| AI Lab tab — version, per-flag reliability bars, retrain | ✅ | `src/App.tsx` AI tab |
+| Export training data (JSON download) | ✅ | `src/App.tsx` AI Lab |
+| CA search / paste lookup | ✅ | `src/services/tokenLookupService.ts` |
 | On-chain enrichment via Helius (holder count, mint auth, top-10) | ✅ | `src/engine/onChain.ts`, `src/services/heliusService.ts` |
-| DexScreener enrichment (maxDrawdown1h, botVolumeRatio, volume5m, marketCap) | ✅ | `src/services/dexScreenerService.ts` → `enrichFeaturesFromDex()` |
+| Holder count uses showZeroBalance:false (no inflated counts) | ✅ | `src/services/heliusService.ts` → `getTokenHolderCount()` |
+| DexScreener enrichment (drawdown, botVolumeRatio, marketCap, multi-tf) | ✅ | `src/services/dexScreenerService.ts` |
+| LP lock verification (Raydium AMM V4 pool parse) | ✅ | `src/services/raydiumService.ts` |
+| Dev wallet clustering (early buyer wallets vs holder list) | ✅ | `src/engine/onChain.ts` → `getEarlyBuyerWallets()` |
+| Birdeye token analytics (holderGrowth24h, holderCount fallback) | ✅ | `src/services/birdeyeService.ts` |
+| Chart-based technical analysis (RSI-5, EMA 25/75, momentum, volume) | ✅ | `src/engine/technicals.ts` → `analyzeTechnicals()` |
+| AI Trading Mindset (GREEN/RED/STANDBY/LIQUIDITY_GAP, 3-step hierarchy) | ✅ | `src/engine/technicals.ts` → `applyTradingMindset()` |
+| Trade Suggestion Panel (Mindset signal, 1:2 RR SL/TP, MC-based targets) | ✅ | `src/components/TradeSuggestionPanel.tsx` |
+| Price history chart from DexScreener % changes (CA paste fix) | ✅ | `src/services/tokenLookupService.ts` → `buildPriceHistoryFromChanges()` |
+| Scanner improvements (age timer, volume badge, social dots, risk borders) | ✅ | `src/App.tsx` |
+| 15-second DexScreener MC refresh + manual refresh button | ✅ | `src/hooks/usePumpFunCoins.ts` → `refreshFromDex()` |
+| Live price sync in analysis panel (selectedCoin tracks coins[] updates) | ✅ | `src/App.tsx` useEffect sync |
+| Price display formatting (no scientific notation) | ✅ | `src/App.tsx` → `fmtPrice()` |
+| Portfolio tab with open positions, P&L, Close Position button | ✅ | `src/App.tsx` portfolio tab |
+| Axiom CSV trade import (flexible column parser) | ✅ | `src/services/tradeImportService.ts` + `src/components/TradeImportModal.tsx` |
+| Wallet scan trade import (Helius Enhanced Transactions API) | ✅ | `src/services/tradeImportService.ts` → `fetchWalletTrades()` |
+| Wallet scan parses pump.fun (nativeTransfers/tokenTransfers) + Jupiter (events.swap) | ✅ | `src/services/tradeImportService.ts` |
+| AI learning from imported trades (P&L → OutcomeLabel → feedback store) | ✅ | `src/services/tradeImportService.ts` → `syncTradesToFeedback()` |
+| FastAPI ML backend (XGBoost, SQLite, feature storage, retrain API) | ✅ | `backend/` |
+| Backend ML blending (60/40 → 80/20 ML/rules as samples grow) | ✅ | `src/hooks/useRiskAnalysis.ts` → `blendWithML()` |
+| Each of 3 scores blended independently (collapse not derived from overall) | ✅ | `src/hooks/useRiskAnalysis.ts` |
+| Feedback sync to backend | ✅ | `src/services/backendService.ts` → `reportAnalysisToBackend()` |
+| Auto-trainer backend sync | ✅ | `src/engine/autoTrainer.ts` |
+| ML Backend panel in AI Lab | ✅ | `src/App.tsx` AI Lab tab |
 | Optional Ollama LLM enhancement | ✅ | `src/engine/explain.ts` → `enrichWithOllama()` |
+| bespoke-minicheck LLM fact-checking (filters hallucinated claims) | ✅ | `src/engine/factCheck.ts` |
 | Phantom wallet connect | ✅ | `src/solana/WalletContext.tsx`, `src/components/HeaderWallet.tsx` |
 | SOL balance display | ✅ | `src/components/RealBalancePanel.tsx` |
 | Simulation buy / SL / TP | ✅ | `src/App.tsx` → `handleQuickBuy()` |
-| Training dataset (localStorage) | ✅ | `src/engine/feedback.ts` |
+| Training dataset (localStorage, 500-entry rolling window) | ✅ | `src/engine/feedback.ts` |
 
-### How the Learning Works
+---
 
-1. You analyze a coin → `logAnalysis()` stores the result **including which flags fired** (`flagCodes[]`)
-2. You record what actually happened (RUGGED / COLLAPSED / HELD / PUMPED) → `recordOutcome()` saves the label then calls `trainModel()` automatically
-3. `trainModel()` reads all labeled entries and computes for each flag: `rugRate = bad_outcomes / total_appearances`
-4. `learnedMultiplier = clamp(rugRate / overallBadRate, 0.1, 3.0)` — flags that reliably predicted rugs get up to 3× their base weight; flags that didn't get down to 0.1×
-5. On the next `scoreToken()` call, the scorer applies these multipliers instead of fixed weights
-6. `getSimilarityBoost()` adds up to +20 confidence points when the active flags have many historical examples
-7. Model version upgrades from `1.0.0-rules` → `1.1.0-trained-{N}` once 5+ outcomes are labeled
+## How the Learning Works
 
-### Known Limitations (Phase 1)
+### Layer 1 — Rules + Adaptive Weights (always active)
+1. Analyze a coin → `logAnalysis()` stores result including `flagCodes[]`
+2. Record outcome (RUGGED / COLLAPSED / HELD / PUMPED) → `recordOutcome()` → auto-calls `trainModel()`
+3. `trainModel()` computes per-flag `rugRate = bad_outcomes / total_appearances`
+4. `learnedMultiplier = clamp(rugRate / overallBadRate, 0.1, 3.0)` — reliable rug predictors get up to 3×
+5. `getSimilarityBoost()` adds up to +20 confidence when flag patterns match historical cases
+6. Version upgrades: `1.0.0-rules` → `1.1.0-trained-{N}` at 5+ labeled outcomes
 
-- Adaptive weights are naive Bayes-style (per-flag rug-rate multipliers), not a true ML model — Phase 2 adds XGBoost
+### Layer 2 — XGBoost ML (requires backend)
+- Frontend syncs labeled feedback to `POST /api/feedback` on startup
+- `POST /api/model/train` triggers XGBoost training (requires ≥20 labeled samples)
+- `POST /api/predict` returns ML probability; frontend blends 60% ML / 40% rules → 80%/20% at 200+ samples
+- Each of the 3 scores (rug/collapse/sustain) is blended independently — collapse is NOT recalculated from blendedRisk
+
+### Layer 3 — Imported Trade Learning
+- Import Axiom CSV or scan wallet via Helius → parse buys/sells → FIFO match → compute P&L
+- P&L % mapped to `OutcomeLabel` — see outcome definitions below
+- `syncTradesToFeedback()` calls `recordOutcome()` for each closed trade → triggers retrain
+
+### Outcome Label Definitions
+
+| Label | Meaning | P&L threshold | Auto-trainer (2h+ price check) |
+|-------|---------|---------------|-------------------------------|
+| **rugged** | Intentional malicious exit — LP pulled, dev dumped tokens, near-total loss | < −85% | liq < $50 AND price < −85% |
+| **collapsed** | Organic death — faded, abandoned, nobody trading | −85% to −40% | vol < $300 OR price < −50% with low volume |
+| **held** | Coin survived, maintaining solid MC — stable to moderate gains. Normal "success" outcome. | −40% to +150% | MC > $8k AND vol > $300 |
+| **pumped** | Rare — consistently and constantly exploding higher in MC. High bar by design. | > +150% | MC > $500k AND vol > $30k AND still appreciating |
+
+**Key distinction:** `rugged` = someone did it to you. `collapsed` = it just died. `held` and `pumped` are both positive outcomes — `held` means the coin is alive and solid, `pumped` means it's genuinely exploding (uncommon).
+
+---
+
+## AI Engine — Heuristic Flags (heuristics.ts)
+
+17 flags across severity tiers. Order matters for tiered flags — higher severity checked first.
+Flags that never had data (`devDumpPct24h`, `liquidityRemovedPct24h`) stay dormant until a data source populates them.
+
+| Code | Severity | Trigger |
+|------|----------|---------|
+| `MINT_AUTH_ACTIVE` | high | mint authority not revoked |
+| `FREEZE_AUTH_ACTIVE` | medium | freeze authority active |
+| `LP_DEV_CONTROLLED` | critical | LP not locked AND owned by dev |
+| `TOP10_CONCENTRATED` | high | top-10 holders > 60% |
+| `TOP10_ELEVATED` | medium | top-10 holders 40–60% |
+| `DEV_HOLD_HIGH` | high | dev holds > 25% |
+| `DEV_HOLD_ELEVATED` | medium | dev holds 10–25% |
+| `DEV_DUMPING` | high | devDumpPct24h > 15% (dormant — no data source yet) |
+| `RAPID_LP_WITHDRAWAL` | critical | liquidityRemovedPct24h > 40% (dormant) |
+| `LOW_HOLDER_COUNT` | medium | holderCount < 50 |
+| `SNIPER_DOMINATED` | high | botVolumeRatio > 85% (checked before BOT_DOMINATED_VOLUME) |
+| `BOT_DOMINATED_VOLUME` | medium | botVolumeRatio 70–85% |
+| `FLASH_PUMP_DUMP` | high | ATH within 10 min AND drawdown > −70% |
+| `NO_SOCIAL_PRESENCE` | low | no Twitter, Telegram, or website |
+| `STALLED_ON_BONDING_CURVE` | medium/high | not graduated at 30 min (medium) / 90 min (high) |
+| `REPEAT_LAUNCH_PUMPED` | high | same symbol previously > $100k MC |
+| `REPEAT_LAUNCH` | low | same symbol previously > $10k MC |
+
+---
+
+## AI Engine — Score Architecture (scorer.ts)
+
+Three independent probability scores (not derived from each other):
+
+- **Rug Prob** — intentional exit signals: mint auth, freeze auth, LP not locked, LP dev-owned, high dev hold, prior rug launch. Reduced by verifiable safety signals.
+- **Collapse Risk** — organic dump signals: bot volume, low holders, sniper domination, whale concentration, no socials, max drawdown, weak buy pressure. Reduced by graduation, holder count, strong buys.
+- **Sustainability** — positive signal accumulation: LP locked, mint revoked, graduated, king-of-hill, healthy distribution, low dev hold, active socials, strong buy pressure, DexScreener boost.
+
+`overallRisk` base = 50 + riskFromFlags + agePenalty + mcPenalty − positiveReduction
+- MC < $5K + not graduated → +10 mcPenalty
+- holderGrowth24h > 20% in 24h → up to +8 positiveReduction bonus
+
+`blendWithML()` in `useRiskAnalysis.ts` blends each score independently — collapse is NOT recalculated from blendedRisk (was a bug, now fixed).
+
+---
+
+## AI Trading Mindset (technicals.ts)
+
+`applyTradingMindset(priceHistory, features, currentMcap)` implements a strict 3-step entry hierarchy.
+
+### Signal States
+| Signal | Meaning |
+|--------|---------|
+| `GREEN` | All 3 steps pass — buy opportunity. SL/TP levels provided at 1:2 RR. |
+| `RED` | Step 3 failed — price below EMA 25. Setup exists but no entry yet. |
+| `STANDBY` | Step 1 or 2 not met — macro trend invalid or no mean reversion setup. |
+| `LIQUIDITY_GAP` | Gate failed — volume draining or spread proxy > 1.5%. Do not trade. |
+
+### Step Hierarchy (strict order)
+1. **Liquidity Gate** — fires first: `volumeH1 / (volumeH6 / 6) < 0.6` OR last-5-price spread > 1.5%
+2. **Step 1 — Macro Trend**: EMA 25 > EMA 75 AND EMA 25 slope is positive (compare vs 3–6 points earlier)
+3. **Step 2 — Micro Setup**: RSI-5 dipped below 20 at some point in last 20 prices, AND current RSI > 25
+4. **Step 3 — Entry Confirm**: current price > EMA 25
+
+### GREEN Levels
+- **SL**: lowest price of the previous 5 price points
+- **TP**: currentPrice + 2 × (currentPrice − SL) — 1:2 risk-to-reward
+- Both SL and TP converted to Market Cap for display
+- Trailing note: shift to trailing stop if price closes below 1s EMA 25 after +3% profit
+
+### Scanner Filter Usage
+`checkMacroEMAStructure(priceHistory)` — lightweight export used by HIGH CONFIDENCE filter.
+Returns `true` (bullish), `false` (bearish to exclude), `null` (< 10 pts → pass through).
+
+---
+
+## HIGH CONFIDENCE Scanner Filter (App.tsx)
+
+4 gates — all must pass (unknown values pass through rather than exclude):
+
+| Gate | Rule | Pass when unknown |
+|------|------|------------------|
+| Market Cap | `coin.mc >= $18,000` | — always required |
+| Risk Score | `quickRiskScore < 60` | unscored coins pass |
+| Macro EMA | EMA 25 > EMA 75 + positive slope | < 10 price points → pass |
+| Dev Hold | `devHold ≤ 30%` | `devHold === -1` (not loaded) → pass |
+
+---
+
+## Technical Analysis (TradeSuggestionPanel)
+
+Uses `analyzeTechnicals(priceHistory, features)` from `src/engine/technicals.ts`:
+- **RSI-5** (Wilder smoothing, works with 2+ price points)
+- **EMA 25 / EMA 75** (seeded from SMA, then exponential weighting)
+- **Momentum trend** — normalizes m5/h1/h6 to per-hour rates, classifies as accelerating / decelerating / reversing / flat
+- **Volume trend** — h1 vs baseline (h6 / 6); expanding / contracting / flat
+- **Buy pressure** — h1 buys / (buys + sells) from DexScreener txns
+- **Signal**: ENTRY (score ≥65) / WAIT (score ≥40) / AVOID (<40)
+- Hard AVOID gates: RSI overbought, decelerating momentum + weak buys, volume contracting + sell dominance, **mint active + LP unlocked/dev-controlled (risk override)**
+
+`TradeSuggestionPanel` now uses `applyTradingMindset()` as the **primary signal** (replaces old SignalBadge):
+- Shows GREEN/RED/STANDBY/LIQUIDITY_GAP badge with 3-step checklist
+- GREEN: SL MC / TP MC at 1:2 RR shown, extended targets TP1/2/3 active
+- RED/STANDBY/LIQUIDITY_GAP: extended targets shown at 40% opacity as reference
+- `analyzeTechnicals()` output still shown as secondary Technical Signals grid
+- Only renders when risk < 55 AND confidence >= 30
+- Trade levels expressed as **Market Cap** not token price (`$K` / `$M` format)
+
+---
+
+## Known Limitations
+
 - `bundlePct` / `sniperHold` always `—` (requires specialized bundle detection service)
-- `devHoldPct` is largest single holder as dev proxy — accurate only after RPC enrichment on coin select
-- Holder count now populated via Helius `getTokenAccounts` (exact total) when a coin is selected; `—` until RPC enrichment completes
-- Solana RPC uses `api.mainnet-beta.solana.com` as fallback — can be slow under load
-- Ollama `ERR_CONNECTION_REFUSED` in console is expected when Ollama is not running — app falls back to template summaries silently
+- `devHoldPct` is a heuristic (early-buyer wallet clustering) — improves with more data
+- `devDumpPct24h` and `liquidityRemovedPct24h` are always `null` — `DEV_DUMPING` and `RAPID_LP_WITHDRAWAL` flags never fire (no data source populates them yet)
+- LP lock verification only works for graduated coins with a Raydium pool address
+- Birdeye API requires `VITE_BIRDEYE_API_KEY` — gracefully returns unchanged features if not set
+- Solscan Pro `/account/defi/activities` requires upgraded plan (HTTP 401) — wallet scan uses Helius instead
+- Helius wallet scan parses two formats: `events.swap` (Jupiter) and `nativeTransfers`/`tokenTransfers` (pump.fun). Other DEX formats may not be detected.
+- Ollama `ERR_CONNECTION_REFUSED` in console is expected when not running — falls back to templates
+- bespoke-minicheck `ERR_CONNECTION_REFUSED` is expected when Ollama not running — fact-check skipped, full LLM output used
+- XGBoost backend requires ≥20 labeled outcomes to train
+- 15s DexScreener refresh batches only the first 30 coins in the tracked list
 
 ---
 
@@ -70,44 +231,114 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 
 ```
 src/
-  App.tsx                         Main app. Tabs: Scanner, Coin Analysis, Portfolio, Trades, AI Lab.
+  App.tsx                         Main app shell. Tabs: Scanner | Coin Analysis | Portfolio | My Trades | AI Lab
+                                  fmtPrice() — USD price formatter (avoids scientific notation).
+                                  selectedCoin syncs live with coins[] via useEffect.
+                                  HIGH CONFIDENCE filter: 4 gates (MC >= $18k, risk < 60, EMA bullish, devHold <= 30%).
   engine/
-    types.ts                      EngineFeatures, RiskResult, RiskFlag, RiskCategory interfaces
-    heuristics.ts                 9 rug-pull detection rules → RiskFlag[]
-    scorer.ts                     Combines flags → risk/confidence scores. coinToFeatures().
-                                  Applies learnedMultipliers from learner.ts. Dynamic modelVersion.
-    explain.ts                    Template explanations + optional Ollama (localhost:11434)
-    onChain.ts                    Solana RPC enrichment (mint auth, freeze auth, top-10 holders)
-    feedback.ts                   localStorage training dataset. logAnalysis(), recordOutcome(),
-                                  getRecentOutcomes(), wasModelCorrect(), getFeedbackStats().
-                                  recordOutcome() auto-retrains after each new label.
-    learner.ts                    Adaptive weight learning. trainModel() reads feedback, computes
-                                  per-flag rug-rate multipliers, persists LearnedModel to localStorage.
-                                  getModelVersion() returns dynamic version string.
-                                  getSimilarityBoost() adds confidence from historical pattern matches.
-    index.ts                      Re-exports all engine public API
+    types.ts                      EngineFeatures, RiskResult, RiskFlag, RiskCategory, RiskScores interfaces
+    heuristics.ts                 17 heuristic flags → RiskFlag[]. Severity tiers: critical/high/medium/low.
+                                  Flags: MINT_AUTH_ACTIVE, FREEZE_AUTH_ACTIVE, LP_DEV_CONTROLLED,
+                                  TOP10_CONCENTRATED, TOP10_ELEVATED, DEV_HOLD_HIGH, DEV_HOLD_ELEVATED,
+                                  LOW_HOLDER_COUNT, SNIPER_DOMINATED (>85%, checked first), BOT_DOMINATED_VOLUME,
+                                  FLASH_PUMP_DUMP, NO_SOCIAL_PRESENCE, STALLED_ON_BONDING_CURVE (30min/90min),
+                                  REPEAT_LAUNCH_PUMPED, REPEAT_LAUNCH, DEV_DUMPING (dormant), RAPID_LP_WITHDRAWAL (dormant)
+    scorer.ts                     Flags → 3 independent probability scores + overallRisk + confidence.
+                                  coinToFeatures(). Applies learnedMultipliers. MC penalty for sub-$5k coins.
+                                  Rug/Collapse/Sustain are independent signal groups, NOT derived from each other.
+    explain.ts                    Template explanations + optional Ollama (localhost:11434).
+                                  enrichWithOllama() takes feats: EngineFeatures as 4th param.
+                                  Ground truth document injected into prompt. Temp = 0.2.
+                                  LLM output piped through factCheckNarrative() post-generation.
+    technicals.ts                 Chart-based TA: RSI-5, EMA 25/75, momentum, volume, buy pressure.
+                                  analyzeTechnicals() → TechnicalAnalysis { signal, indicators, signalScore }
+                                  applyTradingMindset() → MindsetAnalysis { signal, statusLine, reasons,
+                                    step1Macro, step2Setup, step3Entry, slPrice, tpPrice, slMcap, tpMcap,
+                                    rrRatio, trailingNote }
+                                  checkMacroEMAStructure() → boolean | null (scanner filter helper).
+                                  Risk override gate: mint active + LP dev-controlled → forced AVOID.
+    factCheck.ts                  bespoke-minicheck hallucination detection for LLM output.
+                                  buildGroundTruthDocument(feats, flags) → plain-English ground truth.
+                                  factCheckNarrative(narrative, document) → { filtered, removedCount,
+                                    checkedCount, available }. Fail-open if minicheck not running.
+    onChain.ts                    Solana RPC enrichment: mint/freeze auth, top-10 holders, LP lock,
+                                  dev wallet clustering. enrichFeaturesOnChain(mint, feats, raydiumPool?)
+    feedback.ts                   localStorage training store. logAnalysis(), recordOutcome(),
+                                  loadFeedback(), getFeedbackStats(), wasModelCorrect().
+                                  Auto-retrains after each new label.
+    learner.ts                    Adaptive weight learning. trainModel(), getModelVersion(),
+                                  getSimilarityBoost(), loadLearnedModel().
+    autoTrainer.ts                Auto-labels coins based on price action after a delay.
+                                  processReviewQueue() + syncFeedbackToBackend().
+                                  deriveOutcome() thresholds: rugged (liq<$50+price<-85%),
+                                  collapsed (vol<$300), held (MC>$8k+vol>$300), pumped (MC>$500k+vol>$30k).
+    index.ts                      Re-exports all engine public API incl. factCheck exports.
   hooks/
     usePumpFunCoins.ts            Live WS feed. Fast-scores on arrival. Subscribes to trade events.
-    useRiskAnalysis.ts            fast → onChain → DexScreener → Ollama pipeline. Returns result + features.
+                                  refreshFromDex(): batch DexScreener MC/price refresh (up to 30 coins).
+                                  refreshCountdown: 15→0 live countdown state.
+                                  forceRefresh(): immediate refresh + reset countdown.
+    useRiskAnalysis.ts            Analysis pipeline: fast → onChain → DexScreener → Birdeye → Ollama.
+                                  blendWithML() merges XGBoost score when backend is online.
+                                  Each of the 3 scores (rug/collapse/sustain) blended independently.
   services/
-    pumpFunService.ts             pumpportal.fun WS (new tokens + trade events), IPFS metadata,
-                                  CoinGecko SOL price. subscribeNewTokens() returns { cleanup, subscribeMint }.
-    tokenLookupService.ts         CA lookup: DexScreener (primary) → Solana RPC (fallback)
-    heliusService.ts              Helius RPC connection + getTokenHolderCount().
-                                  heliusConnection uses stable mainnet URL for @solana/web3.js calls.
-                                  getTokenHolderCount races beta + mainnet fetch — fastest wins.
-                                  Falls back to public mainnet RPC if not configured.
-    dexScreenerService.ts         DexScreener enrichment. enrichFeaturesFromDex() adds maxDrawdown1h,
-                                  botVolumeRatio (from txns.h1 buy/sell counts), volume5m, marketCapUsd.
-                                  Free, no API key, CORS-open. Only overwrites null/zero fields.
+    pumpFunService.ts             pumpportal.fun WebSocket (new tokens + trade events), IPFS metadata,
+                                  CoinGecko SOL price.
+    tokenLookupService.ts         CA lookup: DexScreener primary → Solana RPC fallback.
+                                  buildPriceHistoryFromChanges() reconstructs chart from % deltas.
+    heliusService.ts              Helius RPC: getTokenHolderCount() with showZeroBalance:false.
+                                  Races beta + mainnet endpoints. Zero-balance accounts excluded.
+    dexScreenerService.ts         enrichFeaturesFromDex(): maxDrawdown1h, botVolumeRatio, volume5m,
+                                  marketCap, priceChangeM5/H1/H6, buyPressureH1, volumeH1/H6usd.
+    raydiumService.ts             checkLpLock(): parses Raydium AMM V4 pool, checks locker programs.
+    birdeyeService.ts             enrichFeaturesFromBirdeye(): holderGrowth24h, holderCount fallback.
+                                  Requires VITE_BIRDEYE_API_KEY.
+    backendService.ts             FastAPI client: checkBackendHealth(), syncFeedbackToBackend(),
+                                  getMLPrediction(), reportAnalysisToBackend(), triggerBackendTrain().
+    tradeImportService.ts         Axiom CSV parser (flexible column aliases) + Helius wallet scan.
+                                  Dual-path wallet parser: events.swap (Jupiter) + nativeTransfers/
+                                  tokenTransfers (pump.fun). No type=SWAP filter (pump.fun = UNKNOWN type).
+                                  matchAndComputePnl() FIFO-matches buys/sells.
+                                  syncTradesToFeedback() feeds closed trades to AI.
+                                  saveImportedTrades() / loadImportedTrades() for localStorage persistence.
   components/
-    RiskAnalysisPanel.tsx         AI verdict UI. Outcome buttons. Model correctness indicator.
+    RiskAnalysisPanel.tsx         AI verdict UI. Outcome buttons with tooltips. Model correctness indicator.
+                                  Outcome legend: Rugged=intentional exit, Collapsed=organic death,
+                                  Held=stable MC, Pumped=rare sustained explosion.
+    TradeSuggestionPanel.tsx      PRIMARY: MindsetBadge (GREEN/RED/STANDBY/LIQUIDITY_GAP) with 3-step checklist.
+                                  GREEN: SL MC / TP MC at 1:2 RR + trailing exit note.
+                                  SECONDARY: TechGrid (RSI-5, EMA 25/75, momentum, volume, buy pressure).
+                                  Extended targets TP1/2/3 in $K/$M. Conviction bar.
+                                  Only renders when risk < 55 AND confidence >= 30.
+    TradeImportModal.tsx          Two-tab import UI: CSV Upload | Wallet Scan.
+                                  Preview table with P&L and AI outcome labels before confirming import.
     HeaderWallet.tsx              Phantom connect/disconnect
     RealBalancePanel.tsx          On-chain SOL balance (read-only)
     TestTransactionButton.tsx     Devnet test transaction
   solana/
     connection.ts                 Solana Connection. Reads VITE_SOLANA_CLUSTER / VITE_RPC_ENDPOINT.
     WalletContext.tsx             Phantom wallet provider
+  utils/
+    cn.ts                         Tailwind class merge utility
+backend/
+  main.py                         FastAPI entry point. CORS, lifespan, router registration.
+                                  Run: uvicorn backend.main:app --reload --port 8000
+  db/
+    database.py                   SQLAlchemy engine + session factory (SQLite: desktopcoin.db)
+    models.py                     FeedbackEntry ORM model
+  routers/
+    feedback.py                   POST /api/feedback — store labeled training data
+    predict.py                    POST /api/predict — XGBoost rug probability
+    model.py                      POST /api/model/train, GET /api/model/status
+  schemas/
+    feedback.py                   FeedbackEntrySchema (Pydantic v2, protected_namespaces disabled)
+    prediction.py                 PredictionResponseSchema, ModelStatusSchema
+  services/
+    features.py                   27-feature engineering pipeline (log transforms, bucketing, derived flags)
+    trainer.py                    XGBoost training. Hyperparams scale with dataset size.
+                                  CV with 3 folds at 50+ samples.
+    predictor.py                  Inference service. Loads saved model, returns rug probability.
+  seed_training_data.py           One-time script to bootstrap training data from known coin outcomes.
 ```
 
 ---
@@ -116,39 +347,86 @@ src/
 
 | Decision | Reason |
 |----------|--------|
-| No backend (Phase 1) | App is frontend-only. Add FastAPI backend in Phase 2 when ML model is ready. |
-| No Claude/OpenAI API | Use local Ollama (llama3.2 at localhost:11434) for narrative summaries. Graceful fallback to templates if not running. |
-| pump.fun REST API blocked | Cloudflare challenge — cannot be proxied. Use pumpportal.fun WebSocket + IPFS + CoinGecko instead. |
-| CA lookup uses DexScreener first | `api.dexscreener.com/latest/dex/tokens/{mint}` — free, no key, CORS-open. Falls back to Solana RPC only for tokens not yet indexed. |
-| No Node.js Buffer in browser code | Vite builds don't have Buffer globally. Use DataView + TextEncoder/Decoder + Uint8Array instead. |
-| Training data in localStorage | Phase 1 self-improvement. Export to JSON for Phase 2 ML training when 500+ outcomes are recorded. |
-| VITE_RPC_ENDPOINT is for wallet only | Do NOT use it in tokenLookupService — it may be a devnet endpoint. Lookup service uses its own mainnet RPC list. |
+| Helius for wallet scan, not Solscan | Solscan Pro `/account/defi/activities` requires an upgraded plan (HTTP 401). Helius Enhanced Transactions API is free with `VITE_HELIUS_API_KEY`. |
+| No Claude/OpenAI API | Use local Ollama (llama3.2 at localhost:11434). Graceful fallback to templates. |
+| pump.fun REST API blocked | Cloudflare challenge. Use pumpportal.fun WebSocket + IPFS + CoinGecko instead. |
+| CA lookup uses DexScreener first | Free, no key, CORS-open. Falls back to Solana RPC for tokens not yet indexed. |
+| No Node.js Buffer in browser code | Vite builds lack Buffer globally. Use DataView + TextEncoder/Decoder + Uint8Array. |
+| VITE_RPC_ENDPOINT is wallet-only | Do NOT use in tokenLookupService — may be a devnet endpoint. Lookup uses its own mainnet RPC list. |
+| Trade levels in Market Cap not price | Memecoins have prices like 0.000000023. MC ($K/$M) is immediately readable and actionable. |
+| RSI-5 and EMA 25/75 | User's preferred TA settings for fast-moving memecoins. Do not change without user instruction. |
+| Helius getTokenAccounts showZeroBalance:false | Without this, Helius returns ALL ever-created token accounts including zero-balance ones, inflating holder count 3–5×. |
+| Wallet scan no type=SWAP filter | pump.fun direct trades are classified as UNKNOWN by Helius, not SWAP. Filtering by type=SWAP silently drops all pump.fun trades. |
+| 3 independent probability scores | Collapse and Sustain were previously derived from overallRisk (pure complements). Now independent signal groups reading different EngineFeatures subsets. |
+| Mindset over simple ENTRY/WAIT/AVOID | The 3-step hierarchy enforces discipline: no entry without macro trend + mean reversion setup + price confirmation. Hard liquidity gate prevents trading thin markets. |
 
 ---
 
 ## Environment Variables
 
 ```
-VITE_SOLANA_CLUSTER=mainnet-beta   # or devnet (default: devnet) — wallet only
-VITE_RPC_ENDPOINT=                 # optional custom RPC for wallet (devnet or mainnet)
-VITE_TRADING_MODE=LIVE             # only set this when ready for real trades (default: simulation)
-VITE_HELIUS_URL=https://mainnet.helius-rpc.com/   # Helius stable mainnet (AI enrichment only)
-VITE_HELIUS_BETA_URL=https://beta.helius-rpc.com  # Helius beta — lowest latency, optional
-VITE_HELIUS_API_KEY=               # Helius API key — get free at helius.dev
+# Wallet / RPC
+VITE_SOLANA_CLUSTER=mainnet-beta      # wallet only (devnet or mainnet-beta)
+VITE_RPC_ENDPOINT=                    # optional custom RPC for wallet only
+
+# Trading mode
+VITE_TRADING_MODE=LIVE                # only set when ready for real trades (default: simulation)
+
+# Helius — AI enrichment + wallet scan
+VITE_HELIUS_URL=https://mainnet.helius-rpc.com/
+VITE_HELIUS_BETA_URL=https://beta.helius-rpc.com
+VITE_HELIUS_API_KEY=                  # get free at helius.dev
+
+# Optional enrichment
+VITE_BIRDEYE_API_KEY=                 # get free at birdeye.so
+VITE_SOLSCAN_API_KEY=                 # Solscan Pro key — currently unused (requires upgraded plan for DeFi activities)
 ```
 
 ---
 
-## What's Next (Phase 2 priorities)
+## Ollama Setup (optional — for LLM narrative summaries)
 
-1. **Dev wallet clustering** — group wallets by timing/behavior to improve `devHold` accuracy
-2. **LP lock verification** — parse Raydium pool accounts for graduated coins
-3. **Birdeye API** — token analytics, 24h volume, price history (free tier, API key required)
-4. **Python ML backend** — FastAPI + XGBoost trained on the localStorage feedback export (target: 500+ labeled outcomes)
+```bash
+# 1. Install Ollama: https://ollama.com/download
+# 2. Pull required models:
+ollama pull llama3.2           # narrative generation
+ollama pull bespoke-minicheck  # hallucination detection (fact-checks LLM output)
+# 3. Ollama runs automatically on localhost:11434
+# 4. App detects it on startup — no config needed
+```
+- If not running: templates are used for summaries, fact-check is skipped (fail-open)
+- `ERR_CONNECTION_REFUSED` in console is expected and harmless when Ollama is off
+
+---
+
+## Backend Setup
+
+```bash
+# From project root
+pip install -r backend/requirements.txt
+uvicorn backend.main:app --reload --port 8000
+```
+
+- Auto-creates `desktopcoin.db` and `backend/models/` on first start
+- Requires ≥20 labeled outcomes before XGBoost can train
+- Frontend syncs localStorage feedback automatically on startup
+- ML blend ratio: 60% ML / 40% rules at 20 samples → 80%/20% at 200+
+
+---
+
+## What's Next (Phase 3 priorities)
+
+1. **DEV_DUMPING + RAPID_LP_WITHDRAWAL data** — these two critical flags are coded but always dormant; need a data source for `devDumpPct24h` and `liquidityRemovedPct24h`
+2. **Bundle detection** — populate `bundlePct` / `sniperHold` using a dedicated service
+3. **Token name resolution in wallet scan** — look up symbol/name for imported trades via DexScreener after import
+4. **Birdeye OHLCV** — use candlestick endpoint for proper `volatility1h` calculation
+5. **Online learning** — incremental XGBoost updates without full retrains
+6. **Trade analytics panel** — win rate by risk score bucket, optimal entry conditions
 
 ---
 
 ## Reference Files
 
-- `gemini_instructions.md` — full implementation blueprint for the AI engine (Sections 0–19)
+- `ARCHITECTURE.md` — full system diagram, data flows, and component relationships
+- `gemini_instructions.md` — original implementation blueprint (Sections 0–19)
 - `CLAUDE.md` — this file (current state + quick reference)

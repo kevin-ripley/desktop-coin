@@ -181,6 +181,33 @@ export async function enrichFeaturesFromDex(
   const priorLaunchMaxMcap =
     priorMcap > 0 ? priorMcap : feats.priorLaunchMaxMcap;
 
+  // ── Technical / multi-timeframe signals ──────────────────────────────────
+
+  // Raw signed price changes (distinct from maxDrawdown1h which is abs-negative only)
+  const priceChangeM5 = pair?.priceChange?.m5 ?? null;
+  const priceChangeH1 = pair?.priceChange?.h1 ?? null;
+  const priceChangeH6 = pair?.priceChange?.h6 ?? null;
+
+  // Buy pressure: fraction of h1 transactions that are buys (distinct from botVolumeRatio)
+  const h1Buys  = pair?.txns?.h1?.buys  ?? 0;
+  const h1Sells = pair?.txns?.h1?.sells ?? 0;
+  const buyPressureH1 = (h1Buys + h1Sells) > 0
+    ? h1Buys / (h1Buys + h1Sells)
+    : null;
+
+  // Volume: h1 direct, h6 estimated from txn count × avg trade size
+  const volumeH1usd = pair?.volume?.h1 ?? null;
+  let volumeH6usd: number | null = null;
+  const h6Buys  = pair?.txns?.h6?.buys  ?? 0;
+  const h6Sells = pair?.txns?.h6?.sells ?? 0;
+  if (volumeH1usd !== null && (h1Buys + h1Sells) > 0 && (h6Buys + h6Sells) > 0) {
+    const avgTrade = volumeH1usd / (h1Buys + h1Sells);
+    volumeH6usd = avgTrade * (h6Buys + h6Sells);
+  } else if ((pair?.volume as { h24?: number } | undefined)?.h24 != null) {
+    // cruder fallback: h6 ≈ h24 / 4
+    volumeH6usd = ((pair?.volume as { h24?: number })?.h24 ?? 0) / 4;
+  }
+
   return {
     ...feats,
     maxDrawdown1h,
@@ -190,5 +217,11 @@ export async function enrichFeaturesFromDex(
     holderCount,
     dexBoostActive,
     priorLaunchMaxMcap,
+    priceChangeM5,
+    priceChangeH1,
+    priceChangeH6,
+    buyPressureH1,
+    volumeH1usd,
+    volumeH6usd,
   };
 }

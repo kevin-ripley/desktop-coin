@@ -2,7 +2,22 @@
   "permissions": {
     "allow": [
       "WebSearch",
-      "Bash(npx tsc:*)"
+      "Bash(npx tsc:*)",
+      "Bash(python -m uvicorn backend.main:app --reload --port 8000)",
+      "Bash(pip show:*)",
+      "Bash(curl -s \"https://api.dexscreener.com/latest/dex/tokens/EPuZ1X6pPzac3ELPsT59LStmgaSr4kBJvaAbL15Fpump,NV2RYH954cTJ3ckFUpvfqaQXU4ARqqDH3562nFSpump,6iA73gWCKkLWKbVr8rgibV57MMRxzsaqS9cWpgKBpump,atVjZ7uM8sVrLFi5Xe1JiLGW6mW9pvQdTCWzhNFpump\")",
+      "Bash(python -m json.tool)",
+      "Bash(curl -s \"https://api.dexscreener.com/latest/dex/tokens/Cm6fNnMk7NfzStP9CZpsQA2v3jjzbcYGAxdJySmHpump,4TyZGqRLG3VcHTGMcLBoPUmqYitMVojXinAmkL8xpump,BkUWLJXVwYswqb7NSHNCLdwRjPi8bQ2Z4YzuRaQpump,v5g2uxKKpSAUXkCw8d51A2r9jvBJLDJD7jFPkTSpump\")",
+      "Bash(curl -s \"https://api.dexscreener.com/latest/dex/tokens/EPuZ1X6pPzac3ELPsT59LStmgaSr4kBJvaAbL15Fpump,BkUWLJXVwYswqb7NSHNCLdwRjPi8bQ2Z4YzuRaQpump\")",
+      "Bash(curl -s \"https://api.dexscreener.com/latest/dex/tokens/6iA73gWCKkLWKbVr8rgibV57MMRxzsaqS9cWpgKBpump,Cm6fNnMk7NfzStP9CZpsQA2v3jjzbcYGAxdJySmHpump\")",
+      "Bash(python -m backend.seed_training_data)",
+      "Bash(python -c \":*)",
+      "WebFetch(domain:pro-api.solscan.io)",
+      "WebFetch(domain:docs.solscan.io)",
+      "WebFetch(domain:info.solscan.io)",
+      "WebFetch(domain:ollama.com)",
+      "Bash(ollama list:*)",
+      "Bash(node_modules \")"
     ]
   }
 }

@@ -114,11 +114,20 @@ async function heliusFetch(body: object): Promise<any> {
 export async function getTokenHolderCount(mintAddress: string): Promise<number | null> {
   if (!HELIUS_KEY) return null; // Helius not configured
 
+  // displayOptions.showZeroBalance: false filters out token accounts with a
+  // zero balance — i.e. wallets that bought and sold but never closed their
+  // token account. Without this filter, `total` counts every account ever
+  // created for the mint, which inflates the number significantly.
   const data = await heliusFetch({
     jsonrpc: '2.0',
     id: 'holder-count',
     method: 'getTokenAccounts',
-    params: { mint: mintAddress, page: 1, limit: 1 },
+    params: {
+      mint: mintAddress,
+      page: 1,
+      limit: 1,
+      displayOptions: { showZeroBalance: false },
+    },
   });
 
   const total = data?.result?.total;
