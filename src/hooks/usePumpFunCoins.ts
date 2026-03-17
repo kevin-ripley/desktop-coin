@@ -1,0 +1,245 @@
+/**
+ * usePumpFunCoins.ts
+ * ------------------
+ * Drives the live pump.fun coin feed.
+ *
+ * Data flow (no pump.fun REST API — Cloudflare blocks server-side proxies):
+ *   pumpportal.fun WS → new token event
+ *     └─► add stub coin to list immediately (name/symbol/MC)
+ *     └─► fetch IPFS metadata URI → update image / description / socials
+ *
+ * SOL price: fetched from CoinGecko on mount and refreshed every 5 min.
+ * Age ticker: every 10 s recalculates age from stored createdTimestamp.
+ */
+
+import { useState, useEffect, useRef } from 'react';
+import type { Coin } from '../App';
+import {
+  PumpPortalNewToken,
+  PumpPortalTradeEvent,
+  TokenMetadata,
+  fetchTokenMetadata,
+  fetchSolPrice,
+  subscribeNewTokens,
+} from '../services/pumpFunService';
+import { scoreToken, coinToFeatures } from '../engine';
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+/** Deterministic numeric ID from a base58 mint address. */
+function mintToId(mint: string): number {
+  let h = 0;
+  for (let i = 0; i < mint.length; i++) {
+    h = (Math.imul(31, h) + mint.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h);
+}
+
+/**
+ * Build a Coin from a pumpportal.fun "create" WebSocket event.
+ *
+ * Price & market cap are computed from the bonding-curve reserves:
+ *   price_sol  = vSolInBondingCurve (lamports) / 1e9
+ *              ÷ vTokensInBondingCurve (raw units) × 1e6   (6 decimals)
+ *   price_usd  = price_sol × solPrice
+ *   mc_usd     = marketCapSol × solPrice
+ *
+ * On-chain analysis fields (devHold, bundlePct, top10, sniperHold) are
+ * set to -1 ("not loaded") — the UI renders "—" for these.
+ */
+function portalTokenToCoin(token: PumpPortalNewToken, solPrice: number): Coin {
+  const mcUsd = token.marketCapSol * solPrice;
+  const priceUsd =
+    token.vTokensInBondingCurve > 0
+      ? (token.vSolInBondingCurve / 1e9 / (token.vTokensInBondingCurve / 1e6)) * solPrice
+      : 0;
+
+  return {
+    id: mintToId(token.mint),
+    address: token.mint,
+    name: token.name || 'Unknown',
+    symbol: token.symbol || '???',
+    age: 0,
+    mc: mcUsd,
+    volume5m: 0,
+    price: priceUsd,
+    holders: 0,
+    devHold: -1,
+    top10: -1,
+    bundlePct: -1,
+    sniperHold: -1,
+    isBundled: false,
+    image: `https://api.dicebear.com/7.x/identicon/svg?seed=${token.mint}`,
+    priceHistory: [{ time: '0m', price: priceUsd }],
+    description: '',
+    createdTimestamp: Date.now(),
+    isGraduated: false,
+    raydiumPool: null,
+    twitter: null,
+    telegram: null,
+    website: null,
+    replyCount: 0,
+    isKingOfHill: false,
+    vSolReserves: token.vSolInBondingCurve,
+    vTokenReserves: token.vTokensInBondingCurve,
+  };
+}
+
+// ── Hook ──────────────────────────────────────────────────────────────────
+
+export interface UsePumpFunCoinsResult {
+  coins: Coin[];
+  isLoading: boolean;   // true while the WebSocket is still connecting
+  error: string | null;
+  wsConnected: boolean;
+}
+
+export function usePumpFunCoins(): UsePumpFunCoinsResult {
+  const [coins, setCoins] = useState<Coin[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+
+  // Shared SOL price — updated every 5 min, used synchronously in WS handler
+  const solPriceRef = useRef<number>(0);
+
+  // Mints currently being enriched — prevents duplicate metadata fetches
+  const enrichingRef = useRef<Set<string>>(new Set());
+
+  // Rolling 5-minute trade buffer per mint: { time (ms), sol (SOL amount) }
+  const tradeBufferRef = useRef<Map<string, { time: number; sol: number }[]>>(new Map());
+
+  // subscribeMint is returned by subscribeNewTokens; stored in ref so onToken can call it
+  const subscribeMintRef = useRef<(mint: string) => void>(() => {});
+
+  // ── 1. SOL price (CoinGecko — free, CORS-open) ───────────────────────────
+  useEffect(() => {
+    const refresh = async () => {
+      const p = await fetchSolPrice();
+      if (p > 0) solPriceRef.current = p;
+    };
+    refresh();
+    const id = setInterval(refresh, 5 * 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  // ── 2. WebSocket — new token + trade events ──────────────────────────────
+  useEffect(() => {
+    const { cleanup, subscribeMint } = subscribeNewTokens(
+      async (token: PumpPortalNewToken) => {
+        if (enrichingRef.current.has(token.mint)) return;
+        enrichingRef.current.add(token.mint);
+
+        // Add stub immediately so the coin appears at the top of the list
+        const stub = portalTokenToCoin(token, solPriceRef.current);
+
+        // Fast risk score on arrival — used for confidence filter
+        const quickFeats = coinToFeatures(stub);
+        const quickResult = scoreToken(stub.address, quickFeats, 'fast');
+        stub.quickRiskScore = quickResult.scores.overallRiskScore;
+
+        setCoins((prev) => {
+          if (prev.some((c) => c.address === token.mint)) return prev;
+          return [stub, ...prev.slice(0, 49)];
+        });
+
+        // Subscribe to live trades for this mint
+        subscribeMintRef.current(token.mint);
+
+        // Enrich with metadata from IPFS / Arweave (image, description, socials)
+        try {
+          const meta: TokenMetadata = await fetchTokenMetadata(token.uri);
+          setCoins((prev) =>
+            prev.map((c) =>
+              c.address !== token.mint
+                ? c
+                : {
+                    ...c,
+                    image: meta.image || c.image,
+                    description: meta.description || '',
+                    twitter: meta.twitter || null,
+                    telegram: meta.telegram || null,
+                    website: meta.website || null,
+                  }
+            )
+          );
+        } catch {
+          // Non-critical — stub data is sufficient for display
+        } finally {
+          enrichingRef.current.delete(token.mint);
+        }
+      },
+      (connected) => {
+        setWsConnected(connected);
+        if (connected) {
+          setIsLoading(false);
+          setError(null);
+        }
+      },
+      (trade: PumpPortalTradeEvent) => {
+        const now = Date.now();
+        const fiveMinAgo = now - 5 * 60_000;
+        const solPrice = solPriceRef.current;
+
+        // Update rolling 5-minute trade buffer for this mint
+        const buf = tradeBufferRef.current.get(trade.mint) ?? [];
+        const newBuf = [
+          ...buf.filter((t) => t.time > fiveMinAgo),
+          { time: now, sol: trade.solAmount },
+        ];
+        tradeBufferRef.current.set(trade.mint, newBuf);
+
+        // Derived values from trade
+        const vol5mUsd = newBuf.reduce((s, t) => s + t.sol, 0) * solPrice;
+        const priceUsd =
+          trade.vTokensInBondingCurve > 0
+            ? (trade.vSolInBondingCurve / 1e9 / (trade.vTokensInBondingCurve / 1e6)) * solPrice
+            : 0;
+        const mcUsd = trade.marketCapSol * solPrice;
+        const timeLabel = new Date().toLocaleTimeString('en-US', {
+          hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+        });
+
+        setCoins((prev) =>
+          prev.map((c) => {
+            if (c.address !== trade.mint) return c;
+            const newHistory = [...c.priceHistory, { time: timeLabel, price: priceUsd }].slice(-30);
+            return { ...c, price: priceUsd, mc: mcUsd, volume5m: vol5mUsd, priceHistory: newHistory };
+          })
+        );
+      },
+    );
+
+    // Store subscribeMint so the onToken callback above can call it
+    subscribeMintRef.current = subscribeMint;
+
+    // Surface a timeout error if WS hasn't connected within 15 s
+    const connectTimeout = setTimeout(() => {
+      setIsLoading((prev) => {
+        if (prev) setError('Could not connect to pumpportal.fun live stream. Retrying…');
+        return false;
+      });
+    }, 15_000);
+
+    return () => {
+      cleanup();
+      clearTimeout(connectTimeout);
+    };
+  }, []);
+
+  // ── 3. Age ticker (every 10 s) ───────────────────────────────────────────
+  useEffect(() => {
+    const id = setInterval(() => {
+      setCoins((prev) =>
+        prev.map((coin) => {
+          if (!coin.createdTimestamp) return coin;
+          const newAge = Math.max(0, (Date.now() - coin.createdTimestamp) / 60_000);
+          return { ...coin, age: newAge };
+        })
+      );
+    }, 10_000);
+    return () => clearInterval(id);
+  }, []);
+
+  return { coins, isLoading, error, wsConnected };
+}

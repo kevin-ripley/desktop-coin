@@ -1,28 +1,50 @@
-import { useState, useEffect } from 'react';
-import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings } from 'lucide-react';
+import { useState } from 'react';
+import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2 } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { format } from 'date-fns';
 import { HeaderWallet } from './components/HeaderWallet';
-import { useWallet } from '@solana/wallet-adapter-react'; // Needed to check connection status
+import { RealBalancePanel } from './components/RealBalancePanel';
+import { TestTransactionButton } from './components/TestTransactionButton';
+import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
+import { usePumpFunCoins } from './hooks/usePumpFunCoins';
+import { useRiskAnalysis } from './hooks/useRiskAnalysis';
+import { getFeedbackStats, getRecentOutcomes, wasModelCorrect, loadLearnedModel, trainModel, getModelVersion, loadFeedback } from './engine';
+import type { LearnedModel } from './engine';
+import { lookupTokenByMint } from './services/tokenLookupService';
+import { useWallet } from '@solana/wallet-adapter-react';
 import '@solana/wallet-adapter-react-ui/styles.css';
 
-interface Coin {
+export interface Coin {
   id: number;
   address: string;
   name: string;
   symbol: string;
-  age: number; // in minutes
-  mc: number; // market cap in USD
+  age: number;        // in minutes
+  mc: number;         // market cap in USD
   volume5m: number;
   price: number;
   holders: number;
-  devHold: number; // %
-  top10: number; // %
-  bundlePct: number;
-  sniperHold: number;
+  devHold: number;    // % — use -1 to mean "not yet loaded"
+  top10: number;      // % — use -1 to mean "not yet loaded"
+  bundlePct: number;  // % — use -1 to mean "not yet loaded"
+  sniperHold: number; // % — use -1 to mean "not yet loaded"
   isBundled: boolean;
   image: string;
   priceHistory: { time: string; price: number }[];
+  // pump.fun specific (populated when using live data)
+  description?: string;
+  createdTimestamp?: number;    // unix ms — used for real-time age calculation
+  isGraduated?: boolean;        // true = coin graduated from bonding curve to Raydium
+  raydiumPool?: string | null;
+  twitter?: string | null;
+  telegram?: string | null;
+  website?: string | null;
+  replyCount?: number;
+  isKingOfHill?: boolean;
+  vSolReserves?: number;
+  vTokenReserves?: number;
+  quickRiskScore?: number;  // fast score from engine, set on WS arrival
+  isManualLookup?: boolean; // true when loaded via CA paste, not live feed
 }
 
 interface Trade {
@@ -36,130 +58,38 @@ interface Trade {
   timestamp: Date;
 }
 
-const mockCoins: Coin[] = [
-  {
-    id: 1,
-    address: "8xY...pump123",
-    name: "DOGE2.0",
-    symbol: "D2O",
-    age: 0.8,
-    mc: 245000,
-    volume5m: 185000,
-    price: 0.000245,
-    holders: 1243,
-    devHold: 3,
-    top10: 18,
-    bundlePct: 12,
-    sniperHold: 8,
-    isBundled: false,
-    image: "https://picsum.photos/id/237/200/200",
-    priceHistory: Array.from({ length: 20 }, (_, i) => ({
-      time: `${i}m`,
-      price: 0.0002 + Math.random() * 0.0001
-    }))
-  },
-  {
-    id: 2,
-    address: "9zK...raydium456",
-    name: "CATNIP",
-    symbol: "NIP",
-    age: 4,
-    mc: 890000,
-    volume5m: 67000,
-    price: 0.00089,
-    holders: 3421,
-    devHold: 12,
-    top10: 45,
-    bundlePct: 67,
-    sniperHold: 22,
-    isBundled: true,
-    image: "https://picsum.photos/id/1015/200/200",
-    priceHistory: Array.from({ length: 20 }, (_, i) => ({
-      time: `${i}m`,
-      price: 0.0007 + (i > 10 ? Math.random() * 0.0004 : 0)
-    }))
-  },
-  {
-    id: 3,
-    address: "3pQ...pump789",
-    name: "PEPEKING",
-    symbol: "PKING",
-    age: 0.3,
-    mc: 67000,
-    volume5m: 245000,
-    price: 0.000067,
-    holders: 567,
-    devHold: 2,
-    top10: 14,
-    bundlePct: 8,
-    sniperHold: 5,
-    isBundled: false,
-    image: "https://picsum.photos/id/160/200/200",
-    priceHistory: Array.from({ length: 20 }, (_, i) => ({
-      time: `${i}m`,
-      price: 0.00005 + Math.sin(i / 3) * 0.00002
-    }))
-  },
-  {
-    id: 4,
-    address: "4mL...solana001",
-    name: "BULLRUN",
-    symbol: "BULL",
-    age: 23,
-    mc: 1250000,
-    volume5m: 89000,
-    price: 0.00125,
-    holders: 8754,
-    devHold: 5,
-    top10: 27,
-    bundlePct: 19,
-    sniperHold: 11,
-    isBundled: false,
-    image: "https://picsum.photos/id/201/200/200",
-    priceHistory: Array.from({ length: 20 }, (_, i) => ({
-      time: `${i}m`,
-      price: 0.0011 + Math.random() * 0.0003
-    }))
-  },
-];
 
 export function App() {
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
-  const [coins, setCoins] = useState<Coin[]>(mockCoins);
-  const [activeTab, setActiveTab] = useState<'scanner' | 'trades' | 'ai' | 'portfolio'>('scanner');
+  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio'>('scanner');
   const [trades, setTrades] = useState<Trade[]>([]);
   const [isBuying, setIsBuying] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [modalMessage, setModalMessage] = useState("");
   const [isScanning, setIsScanning] = useState(true);
-  const [analysis, setAnalysis] = useState("");
-  const [confidence, setConfidence] = useState(0);
+  const [showAllCoins, setShowAllCoins] = useState(false);
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [learnedModel, setLearnedModel] = useState<LearnedModel | null>(() => loadLearnedModel());
   const { connected } = useWallet();
 
-  // Simulate live updates
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setCoins(prev => prev.map(coin => {
-        const newAge = Math.min(coin.age + 0.1, 60);
-        const volatility = coin.age < 2 ? 0.15 : 0.04;
-        const newPrice = Math.max(0.00001, coin.price * (1 + (Math.random() - 0.5) * volatility));
+  // Live pump.fun data — replaces all mock coin state and fake price intervals
+  const { coins, isLoading: coinsLoading, error: coinsError, wsConnected } = usePumpFunCoins();
 
-        return {
-          ...coin,
-          age: newAge,
-          price: parseFloat(newPrice.toFixed(8)),
-          mc: Math.floor(coin.mc * (newPrice / coin.price)),
-          volume5m: Math.floor(coin.volume5m * (0.7 + Math.random() * 0.6)),
-          priceHistory: [...coin.priceHistory.slice(1), {
-            time: `${Math.floor(newAge)}m`,
-            price: parseFloat(newPrice.toFixed(8))
-          }]
-        };
-      }));
-    }, 2500);
+  // AI engine analysis for the selected coin
+  const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError } = useRiskAnalysis(selectedCoin);
 
-    return () => clearInterval(interval);
-  }, []);
+  // Engine stats for AI Lab tab
+  const engineStats = getFeedbackStats();
+
+  // Confidence filter: only show coins that pass the risk threshold (or unscored ones)
+  const RISK_FILTER_THRESHOLD = 60;
+  const displayedCoins = showAllCoins
+    ? coins
+    : coins.filter(coin =>
+        coin.quickRiskScore === undefined ||
+        coin.quickRiskScore < RISK_FILTER_THRESHOLD
+      );
 
 
   const copyAddress = (address: string) => {
@@ -172,8 +102,7 @@ export function App() {
       handleQuickBuy(coin);
     } else if (coin) {
       setSelectedCoin(coin);
-      setActiveTab('scanner');
-      generateAIAnalysis(coin);
+      setActiveTab('analysis');
     }
   };
 
@@ -218,53 +147,6 @@ export function App() {
     // console.log("Executing REAL trade on Mainnet...");
   };
 
-  const generateAIAnalysis = (coin: Coin) => {
-    let score = 65;
-    let text = "";
-
-    if (coin.age < 2) {
-      score += 25;
-      text += "EXTREMELY FRESH LAUNCH. High volatility expected. ";
-    } else if (coin.age > 30) {
-      score -= 15;
-      text += "Mature coin with established holders. ";
-    }
-
-    if (coin.devHold < 5) {
-      score += 18;
-      text += "Low dev holdings reduces rug risk. ";
-    } else {
-      score -= 22;
-      text += "High dev holdings - potential exit scam risk. ";
-    }
-
-    if (coin.bundlePct < 20) {
-      score += 20;
-      text += "No significant bundling detected via SOLSCAN. ";
-    } else {
-      score -= 30;
-      text += "High bundler percentage - likely sniped by insiders. ";
-    }
-
-    if (coin.top10 < 35) {
-      score += 12;
-      text += "Healthy distribution among holders. ";
-    }
-
-    if (coin.volume5m > 100000) {
-      score += 15;
-      text += "Strong early volume indicates good interest. ";
-    }
-
-    const finalScore = Math.min(98, Math.max(22, score));
-    setConfidence(finalScore);
-
-    const verdict = finalScore > 75 ? "STRONG BUY" : finalScore > 55 ? "CAUTIOUS BUY" : "AVOID - HIGH RISK";
-
-    const aiText = `${verdict}\n\n${text}\n\nAI Model v0.8.2 trained on 12,459 previous launches.\nSentiment from Twitter/X: Positive (+12%)\nRecommendation: Enter at current MC if score >65. Target 3-8x. Stop loss at -28%.`;
-
-    setAnalysis(aiText);
-  };
   const buyCoin = (coin: Coin) => {
     // Change '!isConnected' to '!connected'
     if (!connected) {
@@ -277,7 +159,7 @@ export function App() {
 
   const analyzeCoin = (coin: Coin) => {
     setSelectedCoin(coin);
-    generateAIAnalysis(coin);
+    setActiveTab('analysis');
   };
 
   return (
@@ -300,6 +182,7 @@ export function App() {
           <div className="space-y-1">
             {[
               { id: 'scanner', label: 'Live Scanner', icon: TrendingUp },
+              { id: 'analysis', label: 'Coin Analysis', icon: BarChart2 },
               { id: 'portfolio', label: 'Portfolio', icon: Wallet },
               { id: 'trades', label: 'My Trades', icon: Target },
               { id: 'ai', label: 'AI Lab', icon: Brain },
@@ -323,18 +206,9 @@ export function App() {
             {/* NEW COMPONENT REPLACES OLD BUTTON/MOCK ADDRESS */}
             <HeaderWallet />
           </div>
-          {connected && (
-            <div className="mt-auto px-4 pt-8">
-              <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-5 text-xs">
-                <div className="flex justify-between items-center mb-2">
-                  <div>SOL BALANCE</div>
-                  <div className="text-emerald-400 font-medium">14.83 SOL</div>
-                </div>
-                <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                  <div className="h-1.5 w-[65%] bg-gradient-to-r from-emerald-400 to-cyan-400"></div>
-                </div>
-              </div>
-            </div>)}
+          <div className="mt-auto px-4 pt-8">
+            <RealBalancePanel />
+          </div>
         </div>
 
         <div className="p-4 border-t border-zinc-800 text-xs text-zinc-500 flex items-center justify-between">
@@ -386,41 +260,103 @@ export function App() {
               <div className="flex justify-between items-end mb-8">
                 <div>
                   <h1 className="text-4xl font-semibold tracking-tighter">Live Crypto Coin Scanner</h1>
-                  <p className="text-zinc-400 mt-1">Real-time Solana launches • Pump.fun + Raydium</p>
+                  <p className="text-zinc-400 mt-1">Real-time Solana launches • pump.fun only</p>
                 </div>
 
-                <div className="flex gap-3">
-                  <input
-                    type="text"
-                    placeholder="Paste coin address to analyze..."
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        const val = (e.target as HTMLInputElement).value.trim();
-                        const found = coins.find(c => c.address.includes(val) || val.includes(c.address));
-                        if (found) {
-                          copyAddress(found.address);
-                        } else {
-                          setModalMessage("Coin not found in live feed");
-                          setShowModal(true);
+                <div className="flex flex-col gap-1">
+                  <div className="flex gap-2">
+                    <input
+                      id="ca-input"
+                      type="text"
+                      placeholder="Paste any pump.fun contract address…"
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter') {
+                          const val = (e.target as HTMLInputElement).value.trim();
+                          if (!val) return;
+                          setLookupError(null);
+                          // Check live feed first
+                          const found = coins.find(c => c.address === val || c.address.startsWith(val));
+                          if (found) {
+                            setSelectedCoin(found);
+                            setActiveTab('analysis');
+                            (e.target as HTMLInputElement).value = '';
+                            return;
+                          }
+                          // Not in feed — look up from Solana mainnet
+                          setIsLookingUp(true);
+                          try {
+                            const coin = await lookupTokenByMint(val);
+                            if (coin) {
+                              setSelectedCoin(coin);
+                              setActiveTab('analysis');
+                              (e.target as HTMLInputElement).value = '';
+                            }
+                          } catch (err: any) {
+                            setLookupError(err?.message ?? 'Lookup failed');
+                          } finally {
+                            setIsLookingUp(false);
+                          }
                         }
-                        (e.target as HTMLInputElement).value = '';
-                      }
-                    }}
-                    className="bg-zinc-900 border border-zinc-700 focus:border-purple-500 w-80 px-5 py-3 rounded-3xl text-sm placeholder:text-zinc-500 outline-none"
-                  />
+                      }}
+                      className="bg-zinc-900 border border-zinc-700 focus:border-purple-500 w-80 px-5 py-3 rounded-3xl text-sm placeholder:text-zinc-500 outline-none"
+                    />
+                    {isLookingUp && (
+                      <div className="flex items-center gap-2 text-xs text-zinc-400 px-2">
+                        <div className="w-3 h-3 border-2 border-purple-400 border-t-transparent rounded-full animate-spin" />
+                        Looking up…
+                      </div>
+                    )}
+                  </div>
+                  {lookupError && (
+                    <div className="text-[11px] text-red-400 px-2">{lookupError}</div>
+                  )}
                 </div>
               </div>
 
-              <div className="grid grid-cols-12 gap-6">
-                {/* Coin List */}
-                <div className="col-span-7 bg-zinc-900 rounded-3xl overflow-hidden border border-zinc-800">
+              <div className="bg-zinc-900 rounded-3xl overflow-hidden border border-zinc-800">
                   <div className="px-8 py-5 border-b border-zinc-800 flex justify-between items-center bg-zinc-950">
-                    <div className="font-semibold">TRENDING LAUNCHES</div>
-                    <div className="text-xs text-zinc-400">UPDATED LIVE • {coins.length} coins</div>
+                    <div className="flex items-center gap-3">
+                      <div className="font-semibold">PUMP.FUN LAUNCHES</div>
+                      <div className="flex bg-zinc-800 rounded-full text-[10px] overflow-hidden">
+                        <button
+                          onClick={() => setShowAllCoins(false)}
+                          className={`px-3 py-1 transition ${!showAllCoins ? 'bg-purple-600 text-white' : 'text-zinc-400 hover:text-white'}`}
+                        >
+                          HIGH CONFIDENCE
+                        </button>
+                        <button
+                          onClick={() => setShowAllCoins(true)}
+                          className={`px-3 py-1 transition ${showAllCoins ? 'bg-zinc-600 text-white' : 'text-zinc-400 hover:text-white'}`}
+                        >
+                          ALL COINS
+                        </button>
+                      </div>
+                    </div>
+                    <div className="text-xs text-zinc-400">
+                      {coinsLoading
+                        ? <span className="animate-pulse">CONNECTING…</span>
+                        : coinsError
+                        ? '⚠ STREAM ERROR'
+                        : `LIVE • ${displayedCoins.length}/${coins.length} coins`}
+                    </div>
                   </div>
 
+                  {coinsError && (
+                    <div className="px-8 py-3 text-xs text-red-400 bg-red-500/5">{coinsError}</div>
+                  )}
+
                   <div className="divide-y divide-zinc-800">
-                    {coins.map(coin => (
+                    {coins.length === 0 && !coinsLoading && (
+                      <div className="px-8 py-16 text-center text-zinc-500 text-sm">
+                        <div className="text-zinc-400 font-medium mb-2">
+                          {wsConnected ? '⚡ Scanning for new launches…' : '⏳ Connecting to live stream…'}
+                        </div>
+                        <div className="text-xs text-zinc-600">
+                          New pump.fun tokens appear here the moment they are created on-chain.
+                        </div>
+                      </div>
+                    )}
+                    {displayedCoins.map(coin => (
                       <div
                         key={coin.id}
                         onClick={() => analyzeCoin(coin)}
@@ -429,10 +365,17 @@ export function App() {
                         <img src={coin.image} alt="" className="w-9 h-9 rounded-2xl object-cover ring-1 ring-offset-2 ring-offset-zinc-900 ring-zinc-700" />
 
                         <div className="flex-1">
-                          <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <div className="font-semibold">{coin.name}</div>
                             <div className="text-xs font-mono text-zinc-500">{coin.symbol}</div>
-                            {coin.age < 2 && <div className="px-2 py-px text-[10px] bg-orange-500 text-black rounded">NEW</div>}
+                            {coin.age < 2 && <div className="px-2 py-px text-[10px] bg-orange-500 text-black rounded font-bold">NEW</div>}
+                            {coin.isGraduated && <div className="px-2 py-px text-[10px] bg-purple-600 text-white rounded">GRAD</div>}
+                            {coin.isKingOfHill && <div className="px-2 py-px text-[10px] bg-yellow-500 text-black rounded">👑 KING</div>}
+                            {coin.quickRiskScore !== undefined && (
+                              <div className={`px-2 py-px text-[10px] rounded font-mono ${coin.quickRiskScore >= 60 ? 'bg-red-900 text-red-300' : coin.quickRiskScore >= 40 ? 'bg-amber-900 text-amber-300' : 'bg-emerald-900 text-emerald-300'}`}>
+                                R{coin.quickRiskScore}
+                              </div>
+                            )}
                           </div>
                           <div className="text-xs text-zinc-500 font-mono">{coin.address.slice(0, 11)}...</div>
                         </div>
@@ -470,107 +413,241 @@ export function App() {
                   </div>
                 </div>
 
-                {/* Side Metrics / Selected Preview */}
-                <div className="col-span-5 space-y-6">
-                  {selectedCoin ? (
-                    <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800">
-                      <div className="flex gap-4">
-                        <img src={selectedCoin.image} alt="" className="w-14 h-14 rounded-2xl" />
-                        <div className="flex-1">
-                          <div className="flex justify-between">
-                            <div>
-                              <div className="font-bold text-2xl">{selectedCoin.name}</div>
-                              <div className="font-mono text-xs text-purple-400">{selectedCoin.address}</div>
+            </div>
+          )}
+
+          {activeTab === 'analysis' && (
+            <div>
+              {/* Search bar — always visible */}
+              <div className="mb-6 flex flex-col gap-1">
+                <div className="flex gap-3 items-center">
+                  <input
+                    type="text"
+                    placeholder="Paste any pump.fun contract address to analyze…"
+                    onKeyDown={async (e) => {
+                      if (e.key !== 'Enter') return;
+                      const val = (e.target as HTMLInputElement).value.trim();
+                      if (!val) return;
+                      setLookupError(null);
+                      const found = coins.find(c => c.address === val || c.address.startsWith(val));
+                      if (found) {
+                        setSelectedCoin(found);
+                        (e.target as HTMLInputElement).value = '';
+                        return;
+                      }
+                      setIsLookingUp(true);
+                      try {
+                        const coin = await lookupTokenByMint(val);
+                        if (coin) {
+                          setSelectedCoin(coin);
+                          (e.target as HTMLInputElement).value = '';
+                        }
+                      } catch (err: any) {
+                        setLookupError(err?.message ?? 'Lookup failed');
+                      } finally {
+                        setIsLookingUp(false);
+                      }
+                    }}
+                    className="bg-zinc-900 border border-zinc-700 focus:border-purple-500 flex-1 px-5 py-3 rounded-3xl text-sm placeholder:text-zinc-500 outline-none"
+                  />
+                  {isLookingUp && (
+                    <div className="flex items-center gap-2 text-xs text-zinc-400">
+                      <div className="w-3 h-3 border-2 border-purple-400 border-t-transparent rounded-full animate-spin" />
+                      Looking up…
+                    </div>
+                  )}
+                </div>
+                {lookupError && (
+                  <div className="text-[11px] text-red-400 px-2">{lookupError}</div>
+                )}
+              </div>
+
+              {!selectedCoin ? (
+                <div className="flex flex-col items-center justify-center h-72 text-center">
+                  <BarChart2 className="w-12 h-12 text-zinc-700 mb-4" />
+                  <div className="text-zinc-400 text-lg font-medium">No coin selected</div>
+                  <div className="text-zinc-600 text-sm mt-2">Paste a contract address above or pick a coin from the Live Scanner.</div>
+                  <button
+                    onClick={() => setActiveTab('scanner')}
+                    className="mt-6 px-6 py-2.5 bg-zinc-800 hover:bg-zinc-700 rounded-2xl text-sm transition"
+                  >
+                    Go to Scanner
+                  </button>
+                </div>
+              ) : (
+                <div>
+                  {/* Coin header */}
+                  <div className="flex items-center gap-5 mb-8">
+                    <img src={selectedCoin.image} alt="" className="w-16 h-16 rounded-2xl ring-1 ring-zinc-700" />
+                    <div className="flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h1 className="text-3xl font-bold tracking-tighter">{selectedCoin.name}</h1>
+                        <span className="text-zinc-500 font-mono text-sm">{selectedCoin.symbol}</span>
+                        {selectedCoin.isManualLookup && (
+                          <span className="text-[10px] px-2 py-px bg-cyan-900 text-cyan-300 rounded font-mono">LOOKUP</span>
+                        )}
+                        {selectedCoin.isGraduated && <span className="text-[10px] px-2 py-px bg-purple-700 text-white rounded">GRAD</span>}
+                        {selectedCoin.isKingOfHill && <span className="text-[10px] px-2 py-px bg-yellow-500 text-black rounded">👑 KING</span>}
+                      </div>
+                      <div className="font-mono text-xs text-zinc-500 mt-1">{selectedCoin.address}</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-2xl font-semibold text-emerald-400">${selectedCoin.price}</div>
+                      <div className="text-[10px] text-zinc-500 uppercase tracking-widest">Current Price</div>
+                    </div>
+                  </div>
+
+                  {/* Two-column layout */}
+                  <div className="grid grid-cols-12 gap-6">
+
+                    {/* Left: stats, chart, actions */}
+                    <div className="col-span-5 space-y-5">
+
+                      {/* Key metrics */}
+                      <div className="bg-zinc-900 rounded-3xl p-5 border border-zinc-800">
+                        <div className="text-xs uppercase tracking-widest text-zinc-500 mb-3">Key Metrics</div>
+                        <div className="grid grid-cols-2 gap-3 text-center">
+                          <div className="bg-zinc-950 rounded-2xl py-4">
+                            <div className="text-xs text-zinc-400">MCAP</div>
+                            <div className="text-xl font-semibold text-white mt-1">${(selectedCoin.mc / 1000).toFixed(0)}k</div>
+                          </div>
+                          <div className="bg-zinc-950 rounded-2xl py-4">
+                            <div className="text-xs text-zinc-400">AGE</div>
+                            <div className={`text-xl font-semibold mt-1 ${selectedCoin.age < 5 ? 'text-orange-400' : 'text-zinc-300'}`}>
+                              {selectedCoin.age < 1 ? selectedCoin.age.toFixed(1) : Math.floor(selectedCoin.age)}m
                             </div>
-                            <div className="text-right">
-                              <div className="text-emerald-400 text-xl font-medium">${selectedCoin.price}</div>
-                              <div className="text-[10px] text-zinc-500">CURRENT</div>
-                            </div>
+                          </div>
+                          <div className="bg-zinc-950 rounded-2xl py-4">
+                            <div className="text-xs text-zinc-400">BUNDLE RISK</div>
+                            {riskLoading && !riskFeatures ? (
+                              <div className="text-xl font-semibold mt-1 text-zinc-600 animate-pulse">…</div>
+                            ) : (
+                              <div className={`text-xl font-semibold mt-1 ${selectedCoin.bundlePct === -1 ? 'text-zinc-600' : selectedCoin.bundlePct > 30 ? 'text-red-400' : 'text-emerald-400'}`}>
+                                {selectedCoin.bundlePct === -1 ? '—' : `${selectedCoin.bundlePct}%`}
+                              </div>
+                            )}
+                          </div>
+                          <div className="bg-zinc-950 rounded-2xl py-4">
+                            <div className="text-xs text-zinc-400">DEV HOLD</div>
+                            {riskLoading && !riskFeatures ? (
+                              <div className="text-xl font-semibold mt-1 text-zinc-600 animate-pulse">…</div>
+                            ) : (
+                              <div className={`text-xl font-semibold mt-1 ${riskFeatures?.devHoldPct == null ? 'text-zinc-600' : riskFeatures.devHoldPct > 10 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                {riskFeatures?.devHoldPct != null ? `${riskFeatures.devHoldPct.toFixed(1)}%` : '—'}
+                              </div>
+                            )}
+                          </div>
+                          <div className="bg-zinc-950 rounded-2xl py-4">
+                            <div className="text-xs text-zinc-400">TOP 10</div>
+                            {riskLoading && !riskFeatures ? (
+                              <div className="text-xl font-semibold mt-1 text-zinc-600 animate-pulse">…</div>
+                            ) : (
+                              <div className={`text-xl font-semibold mt-1 ${riskFeatures?.top10HolderPct == null ? 'text-zinc-600' : riskFeatures.top10HolderPct > 50 ? 'text-red-400' : riskFeatures.top10HolderPct > 30 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                {riskFeatures?.top10HolderPct != null ? `${riskFeatures.top10HolderPct.toFixed(1)}%` : '—'}
+                              </div>
+                            )}
+                          </div>
+                          <div className="bg-zinc-950 rounded-2xl py-4">
+                            <div className="text-xs text-zinc-400">HOLDERS</div>
+                            {riskLoading && !riskFeatures ? (
+                              <div className="text-xl font-semibold mt-1 text-zinc-600 animate-pulse">…</div>
+                            ) : (
+                              <div className="text-xl font-semibold mt-1 text-white">
+                                {riskFeatures?.holderCount != null
+                                  ? riskFeatures.holderCount.toLocaleString()
+                                  : selectedCoin.holders > 0
+                                  ? selectedCoin.holders.toLocaleString()
+                                  : '—'}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>
 
-                      <div className="mt-8 grid grid-cols-3 gap-3 text-center">
-                        <div className="bg-zinc-950 rounded-2xl py-4">
-                          <div className="text-xs text-zinc-400">BUNDLE RISK</div>
-                          <div className={`text-3xl font-semibold mt-1 ${selectedCoin.bundlePct > 30 ? 'text-red-400' : 'text-emerald-400'}`}>
-                            {selectedCoin.bundlePct}%
-                          </div>
-                        </div>
-                        <div className="bg-zinc-950 rounded-2xl py-4">
-                          <div className="text-xs text-zinc-400">DEV %</div>
-                          <div className="text-3xl font-semibold mt-1 text-amber-400">{selectedCoin.devHold}%</div>
-                        </div>
-                        <div className="bg-zinc-950 rounded-2xl py-4">
-                          <div className="text-xs text-zinc-400">TOP 10</div>
-                          <div className="text-3xl font-semibold mt-1">{selectedCoin.top10}%</div>
-                        </div>
-                      </div>
-
-                      <div className="mt-6">
-                        <div className="text-xs uppercase tracking-widest mb-3 text-zinc-400">PRICE HISTORY (LAST 20m)</div>
-                        <div className="h-40 -mx-2">
+                      {/* Price chart */}
+                      <div className="bg-zinc-900 rounded-3xl p-5 border border-zinc-800">
+                        <div className="text-xs uppercase tracking-widest text-zinc-500 mb-3">Price History</div>
+                        <div className="h-44">
                           <ResponsiveContainer width="100%" height="100%">
                             <LineChart data={selectedCoin.priceHistory}>
                               <CartesianGrid strokeDasharray="2 2" stroke="#27272a" />
-                              <XAxis dataKey="time" stroke="#3f3f46" />
-                              <YAxis stroke="#3f3f46" domain={['dataMin', 'dataMax']} />
+                              <XAxis dataKey="time" stroke="#3f3f46" tick={{ fontSize: 10 }} />
+                              <YAxis stroke="#3f3f46" domain={['dataMin', 'dataMax']} tick={{ fontSize: 10 }} />
                               <Tooltip />
-                              <Line
-                                type="natural"
-                                dataKey="price"
-                                stroke="#22d3ee"
-                                strokeWidth={2.5}
-                                dot={false}
-                              />
+                              <Line type="natural" dataKey="price" stroke="#22d3ee" strokeWidth={2.5} dot={false} />
                             </LineChart>
                           </ResponsiveContainer>
                         </div>
                       </div>
 
-                      <div className="flex gap-3 mt-8">
+                      {/* Social links */}
+                      <div className="bg-zinc-900 rounded-3xl p-5 border border-zinc-800">
+                        <div className="text-xs uppercase tracking-widest text-zinc-500 mb-3">Links</div>
+                        <div className="flex flex-wrap gap-2">
+                          <a href={`https://pump.fun/${selectedCoin.address}`} target="_blank" rel="noopener noreferrer"
+                            className="text-xs px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition">
+                            pump.fun ↗
+                          </a>
+                          {selectedCoin.twitter && (
+                            <a href={selectedCoin.twitter.startsWith('http') ? selectedCoin.twitter : `https://x.com/${selectedCoin.twitter}`}
+                              target="_blank" rel="noopener noreferrer"
+                              className="text-xs px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition">
+                              Twitter ↗
+                            </a>
+                          )}
+                          {selectedCoin.telegram && (
+                            <a href={selectedCoin.telegram.startsWith('http') ? selectedCoin.telegram : `https://t.me/${selectedCoin.telegram}`}
+                              target="_blank" rel="noopener noreferrer"
+                              className="text-xs px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition">
+                              Telegram ↗
+                            </a>
+                          )}
+                          {selectedCoin.website && (
+                            <a href={selectedCoin.website} target="_blank" rel="noopener noreferrer"
+                              className="text-xs px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition">
+                              Website ↗
+                            </a>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Actions */}
+                      <div className="flex gap-3">
                         <button
                           onClick={() => buyCoin(selectedCoin)}
                           disabled={isBuying}
-                          className="flex-1 bg-white text-zinc-950 py-4 rounded-2xl font-semibold flex items-center justify-center gap-2 hover:scale-[1.03] transition disabled:opacity-70"
+                          className="flex-1 bg-white text-zinc-950 py-4 rounded-2xl font-semibold flex items-center justify-center gap-2 hover:scale-[1.02] transition disabled:opacity-70"
                         >
-                          {isBuying ? "TRANSACTING ON SOLANA..." : "BUY 0.1 SOL"}
+                          {isBuying ? 'TRANSACTING…' : 'BUY 0.1 SOL'}
                         </button>
-
                         <button
-                          onClick={() => {
-                            setModalMessage("Stoploss and Take Profit order placed.\nSL @ -25% | TP @ 120%");
-                            setShowModal(true);
-                          }}
+                          onClick={() => { setModalMessage('Stoploss and Take Profit order placed.\nSL @ -25% | TP @ 120%'); setShowModal(true); }}
                           className="flex-1 border border-zinc-700 hover:bg-zinc-800 py-4 rounded-2xl font-medium transition"
                         >
                           SET SL/TP
                         </button>
                       </div>
                     </div>
-                  ) : (
-                    <div className="bg-zinc-900/60 border border-dashed border-zinc-700 rounded-3xl h-96 flex flex-col items-center justify-center text-center p-8">
-                      <Brain className="w-10 h-10 text-zinc-600 mb-4" />
-                      <div className="text-zinc-400">Select a coin from the list to get AI analysis</div>
-                      <div className="text-xs mt-6 max-w-[190px] text-zinc-500">Our model has been trained on rug patterns from over 14k launches using SOLSCAN, Dexscreener and social sentiment data.</div>
-                    </div>
-                  )}
 
-                  {selectedCoin && analysis && (
-                    <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-700">
-                      <div className="uppercase text-xs tracking-[1px] text-purple-400 mb-4 flex items-center gap-2">
-                        <Brain className="w-4 h-4" /> AI VERDICT
-                        <div className="flex-1 h-px bg-gradient-to-r from-purple-500/30"></div>
-                        <span className="text-xl font-semibold text-white">{confidence}</span>
-                      </div>
-
-                      <div className="text-sm whitespace-pre-line leading-relaxed text-zinc-300 font-light">
-                        {analysis}
+                    {/* Right: full AI analysis */}
+                    <div className="col-span-7">
+                      <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-700">
+                        <div className="uppercase text-xs tracking-[1px] text-purple-400 mb-5 flex items-center gap-2">
+                          <Brain className="w-4 h-4" /> AI VERDICT
+                          <div className="flex-1 h-px bg-gradient-to-r from-purple-500/30" />
+                        </div>
+                        <RiskAnalysisPanel
+                          result={riskResult}
+                          loading={riskLoading}
+                          error={riskError}
+                          mintAddress={selectedCoin.address}
+                          coinName={selectedCoin.name}
+                        />
                       </div>
                     </div>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -652,69 +729,206 @@ export function App() {
             </div>
           )}
 
-          {activeTab === 'ai' && (
-            <div className="max-w-2xl mx-auto">
-              <div className="mb-8">
-                <h1 className="text-4xl font-semibold tracking-tighter">AI Decision Engine</h1>
-                <p className="text-zinc-400">Self improving model trained on memecoin behavior</p>
-              </div>
+          {activeTab === 'ai' && (() => {
+            const activeVersion = getModelVersion();
+            const isTrained = learnedModel && learnedModel.totalLabeled >= 5;
+            const flagEntries = learnedModel
+              ? Object.values(learnedModel.flagStats).sort((a, b) => b.total - a.total)
+              : [];
+            const trainableFlagEntries = flagEntries.filter(f => f.total >= 5);
 
-              <div className="bg-zinc-900 border border-zinc-700 rounded-3xl p-8">
-                <div className="flex justify-between">
+            return (
+              <div className="max-w-3xl mx-auto">
+                <div className="mb-8 flex items-end justify-between">
                   <div>
-                    <div className="uppercase text-xs mb-1 tracking-widest">MODEL STATUS</div>
-                    <div className="text-5xl font-bold text-white">v0.8.2</div>
+                    <h1 className="text-4xl font-semibold tracking-tighter">AI Decision Engine</h1>
+                    <p className="text-zinc-400">Self-improving model trained on recorded outcomes</p>
                   </div>
-                  <div className="text-right">
-                    <div className="text-emerald-400 text-sm">ACCURACY</div>
-                    <div className="text-6xl font-light text-white -mt-2">81.4%</div>
-                    <div className="text-xs text-zinc-500">on last 421 trades</div>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => {
+                        const model = trainModel();
+                        setLearnedModel(model);
+                      }}
+                      className="px-5 py-2.5 bg-purple-700 hover:bg-purple-600 rounded-2xl text-sm font-medium transition"
+                    >
+                      Retrain Model
+                    </button>
+                    <button
+                      onClick={() => {
+                        const entries = loadFeedback();
+                        if (entries.length === 0) return;
+                        const payload = {
+                          exportedAt: new Date().toISOString(),
+                          version: getModelVersion(),
+                          totalEntries: entries.length,
+                          labeledEntries: entries.filter((e) => e.outcome !== 'unknown').length,
+                          entries,
+                        };
+                        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `desktopcoin-training-${new Date().toISOString().slice(0, 10)}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      className="px-5 py-2.5 bg-zinc-700 hover:bg-zinc-600 rounded-2xl text-sm font-medium transition"
+                    >
+                      Export Training Data
+                    </button>
                   </div>
                 </div>
 
-                <div className="my-10 border border-dashed border-zinc-700 rounded-3xl p-7 bg-black/30">
-                  <div className="text-xs uppercase mb-6 text-zinc-400">RECENT AI LEARNINGS</div>
-                  <div className="space-y-6 text-sm">
-                    <div className="flex gap-4">
-                      <div className="w-6 h-6 flex-none bg-purple-900 rounded-full flex items-center justify-center text-xs">01</div>
-                      <div>
-                        High bundlePct &gt; 55% almost always leads to -65% within 40 minutes
+                {/* Status card */}
+                <div className="bg-zinc-900 border border-zinc-700 rounded-3xl p-8 mb-6">
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <div className="uppercase text-xs mb-1 tracking-widest text-zinc-500">MODEL VERSION</div>
+                      <div className="text-4xl font-bold text-white font-mono">{activeVersion}</div>
+                      <div className={`text-xs mt-1 ${isTrained ? 'text-purple-400' : 'text-zinc-500'}`}>
+                        {isTrained
+                          ? `Adaptive weights active • trained on ${learnedModel!.totalLabeled} outcomes`
+                          : `Rule-based only • record ${Math.max(0, 5 - engineStats.withOutcomes)} more outcomes to activate adaptive weights`}
                       </div>
                     </div>
-                    <div className="flex gap-4">
-                      <div className="w-6 h-6 flex-none bg-purple-900 rounded-full flex items-center justify-center text-xs">02</div>
-                      <div>
-                        Coins with devHold &lt; 4% and volume5m &gt; 140k have 4.2x higher success rate
+                    <div className="text-right">
+                      <div className="text-emerald-400 text-sm">HIGH-RISK ACCURACY</div>
+                      <div className="text-6xl font-light text-white -mt-1">
+                        {engineStats.highRiskAccuracy !== null ? `${engineStats.highRiskAccuracy}%` : '—'}
+                      </div>
+                      <div className="text-xs text-zinc-500">{engineStats.withOutcomes} outcomes recorded</div>
+                    </div>
+                  </div>
+
+                  {/* Progress bar toward adaptive mode */}
+                  {!isTrained && (
+                    <div className="mt-6">
+                      <div className="flex justify-between text-[10px] text-zinc-500 mb-1">
+                        <span>OUTCOMES TOWARD ADAPTIVE WEIGHTS</span>
+                        <span>{engineStats.withOutcomes} / 5</span>
+                      </div>
+                      <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-purple-600 rounded-full transition-all"
+                          style={{ width: `${Math.min(100, (engineStats.withOutcomes / 5) * 100)}%` }}
+                        />
                       </div>
                     </div>
-                    <div className="flex gap-4">
-                      <div className="w-6 h-6 flex-none bg-purple-900 rounded-full flex items-center justify-center text-xs">03</div>
-                      <div>
-                        Early Twitter sentiment has a 0.81 correlation with 6hr performance
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-6 mb-6">
+                  {/* Per-flag reliability */}
+                  <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6">
+                    <div className="text-xs uppercase tracking-widest text-zinc-500 mb-4">Flag Reliability</div>
+                    {trainableFlagEntries.length === 0 ? (
+                      <div className="text-sm text-zinc-600 text-center py-6">
+                        Flag stats appear here after 5+ samples per flag.
                       </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {trainableFlagEntries.map(stat => {
+                          const pct = Math.round(stat.rugRate * 100);
+                          const reliability = pct >= 70 ? 'high' : pct >= 40 ? 'medium' : 'low';
+                          const barColor = reliability === 'high' ? 'bg-red-500' : reliability === 'medium' ? 'bg-amber-400' : 'bg-zinc-500';
+                          const textColor = reliability === 'high' ? 'text-red-400' : reliability === 'medium' ? 'text-amber-400' : 'text-zinc-500';
+                          return (
+                            <div key={stat.code}>
+                              <div className="flex justify-between text-[10px] mb-1">
+                                <span className="text-zinc-400 truncate pr-2">{stat.code.replace(/_/g, ' ')}</span>
+                                <span className={`font-mono flex-none ${textColor}`}>{pct}% rug ({stat.total})</span>
+                              </div>
+                              <div className="h-1 bg-zinc-800 rounded-full overflow-hidden">
+                                <div className={`h-full ${barColor} rounded-full`} style={{ width: `${pct}%` }} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Recent outcomes */}
+                  <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6">
+                    <div className="text-xs uppercase tracking-widest text-zinc-500 mb-4">Recent Outcomes</div>
+                    {(() => {
+                      const recent = getRecentOutcomes(6);
+                      if (recent.length === 0) {
+                        return (
+                          <div className="text-sm text-zinc-600 text-center py-6">
+                            No outcomes yet. Select a coin, analyze it, then mark what happened.
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="space-y-2.5">
+                          {recent.map((entry, i) => {
+                            const correct = wasModelCorrect(entry);
+                            return (
+                              <div key={entry.mintAddress + i} className="flex items-center gap-2.5 text-xs">
+                                <div className={`w-4 h-4 flex-none rounded-full flex items-center justify-center text-[9px] font-bold ${
+                                  correct === true  ? 'bg-emerald-900 text-emerald-400' :
+                                  correct === false ? 'bg-red-900 text-red-400' :
+                                  'bg-zinc-800 text-zinc-500'
+                                }`}>
+                                  {correct === true ? '✓' : correct === false ? '✗' : '?'}
+                                </div>
+                                <span className="text-zinc-300 truncate flex-1">{entry.coinName || entry.mintAddress.slice(0, 10) + '…'}</span>
+                                <span className="text-zinc-600 flex-none">R{entry.riskScore > 0 ? entry.riskScore : '—'}</span>
+                                <span className={`flex-none font-mono ${
+                                  entry.outcome === 'rugged' || entry.outcome === 'collapsed' ? 'text-red-400' :
+                                  entry.outcome === 'pumped' ? 'text-emerald-400' : 'text-blue-400'
+                                }`}>{entry.outcome.toUpperCase()}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                {/* Stats row */}
+                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6">
+                  <div className="grid grid-cols-4 gap-4 text-center text-sm">
+                    <div>
+                      <div className="text-2xl font-semibold text-white">{engineStats.totalAnalyzed}</div>
+                      <div className="text-xs text-zinc-500 mt-0.5">Coins analyzed</div>
+                    </div>
+                    <div>
+                      <div className="text-2xl font-semibold text-white">{engineStats.withOutcomes}</div>
+                      <div className="text-xs text-zinc-500 mt-0.5">Outcomes labeled</div>
+                    </div>
+                    <div>
+                      <div className="text-2xl font-semibold text-white">{learnedModel?.trainableCount ?? 0}</div>
+                      <div className="text-xs text-zinc-500 mt-0.5">Training samples</div>
+                    </div>
+                    <div>
+                      <div className="text-2xl font-semibold text-white">{coins.length}</div>
+                      <div className="text-xs text-zinc-500 mt-0.5">Live this session</div>
                     </div>
                   </div>
                 </div>
 
-                <button
-                  onClick={() => {
-                    setModalMessage("AI has been retrained with latest 184 launches.\nNew accuracy improved by 3.4%");
-                    setShowModal(true);
-                  }}
-                  className="w-full py-6 border border-white/5 hover:border-purple-400 transition text-sm tracking-widest rounded-3xl"
-                >
-                  RETRAIN ON NEW DATASET
-                </button>
+                {/* Dev Tools */}
+                <div className="mt-6">
+                  <div className="text-xs uppercase tracking-widest text-zinc-500 mb-3">DEV TOOLS</div>
+                  <TestTransactionButton />
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Status Footer */}
         <div className="h-11 bg-zinc-900 border-t border-zinc-800 text-xs text-zinc-500 flex items-center px-8 justify-between font-mono">
-          <div>SOLANA MAINNET • 231ms</div>
-          <div>4.2k coins scanned today • 19 buys executed</div>
-          <div>POWERED BY PHANTOM + JUPITER + CUSTOM BUNDLER</div>
+          <div>PUMP.FUN SCANNER • {coins.length} coins loaded</div>
+          <div className="flex items-center gap-2">
+            <div className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
+            {wsConnected ? 'WS LIVE' : 'WS RECONNECTING…'}
+          </div>
+          <div>POWERED BY PUMP.FUN + PUMPPORTAL + PHANTOM</div>
         </div>
       </div>
 

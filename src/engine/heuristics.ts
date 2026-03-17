@@ -1,0 +1,128 @@
+import type { EngineFeatures, RiskFlag } from './types';
+
+export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
+  const flags: RiskFlag[] = [];
+
+  // ── Structural authority flags ──────────────────────────────────────────
+
+  if (feats.mintAuthorityActive === true) {
+    flags.push({
+      code: 'MINT_AUTH_ACTIVE',
+      label: 'Mint authority still active',
+      severity: 'high',
+      details: 'Dev can mint unlimited new tokens and dump them — a classic Solana rug pattern.',
+    });
+  }
+
+  if (feats.freezeAuthorityActive === true) {
+    flags.push({
+      code: 'FREEZE_AUTH_ACTIVE',
+      label: 'Freeze authority still active',
+      severity: 'medium',
+      details: 'Active freeze authority can be abused to restrict transfers or lock holders out.',
+    });
+  }
+
+  if (feats.lpLocked === false && feats.lpOwnedByDev === true) {
+    flags.push({
+      code: 'LP_DEV_CONTROLLED',
+      label: 'Liquidity pool tokens controlled by dev',
+      severity: 'critical',
+      details: 'Developer can remove all liquidity at any time — the most common LP rug pattern.',
+    });
+  }
+
+  // ── Holder concentration ────────────────────────────────────────────────
+
+  if (feats.top10HolderPct !== null && feats.top10HolderPct > 60) {
+    flags.push({
+      code: 'TOP10_CONCENTRATED',
+      label: 'Highly concentrated holder base',
+      severity: 'high',
+      details: `Top 10 wallets control ${feats.top10HolderPct.toFixed(1)}% of supply — concentrated dumps are likely.`,
+    });
+  }
+
+  if (feats.devHoldPct !== null && feats.devHoldPct > 20) {
+    flags.push({
+      code: 'DEV_HOLD_HIGH',
+      label: 'Large dev / insider holdings',
+      severity: 'medium',
+      details: `Dev-associated wallets hold ${feats.devHoldPct.toFixed(1)}% of supply. Watch for sell pressure into volume spikes.`,
+    });
+  }
+
+  // ── Dev dumping behavior ─────────────────────────────────────────────────
+
+  if (feats.devDumpPct24h !== null && feats.devDumpPct24h > 15) {
+    flags.push({
+      code: 'DEV_DUMPING',
+      label: 'Developer / insiders actively dumping',
+      severity: 'high',
+      details: `Dev wallets sold ~${feats.devDumpPct24h.toFixed(1)}% of supply in 24h — a common exit pattern.`,
+    });
+  }
+
+  // ── Liquidity dynamics ───────────────────────────────────────────────────
+
+  if (feats.liquidityRemovedPct24h !== null && feats.liquidityRemovedPct24h > 40) {
+    flags.push({
+      code: 'RAPID_LP_WITHDRAWAL',
+      label: 'Rapid liquidity withdrawal',
+      severity: 'critical',
+      details: `~${feats.liquidityRemovedPct24h.toFixed(1)}% of liquidity removed in 24h — strong LP rug signal.`,
+    });
+  }
+
+  // ── Volume manipulation ──────────────────────────────────────────────────
+
+  if (feats.botVolumeRatio !== null && feats.botVolumeRatio > 0.7) {
+    flags.push({
+      code: 'BOT_DOMINATED_VOLUME',
+      label: 'Volume appears bot-dominated',
+      severity: 'medium',
+      details: 'Trade patterns suggest heavy wash-trading or bots, which can fake organic demand before a dump.',
+    });
+  }
+
+  // ── Price behavior ───────────────────────────────────────────────────────
+
+  if (
+    feats.timeToAthMinutes !== null &&
+    feats.timeToAthMinutes < 10 &&
+    feats.maxDrawdown1h !== null &&
+    feats.maxDrawdown1h < -70
+  ) {
+    flags.push({
+      code: 'FLASH_PUMP_DUMP',
+      label: 'Very short-lived pump followed by deep dump',
+      severity: 'high',
+      details: 'Price spiked then crashed within minutes — a classic farm-and-dump launch pattern.',
+    });
+  }
+
+  // ── Social / metadata quality ────────────────────────────────────────────
+
+  if (!feats.hasTwitter && !feats.hasTelegram && !feats.hasWebsite) {
+    flags.push({
+      code: 'NO_SOCIAL_PRESENCE',
+      label: 'No social links or website',
+      severity: 'low',
+      details: 'No community channels or website linked. May be legitimate but reduces accountability.',
+    });
+  }
+
+  // ── Graduation / bonding curve signals ───────────────────────────────────
+  // A coin still on the bonding curve (not graduated) has limited on-chain risk
+  // visibility since LP hasn't been created yet — flag data incompleteness.
+  if (!feats.isGraduated && feats.ageMinutes > 120) {
+    flags.push({
+      code: 'STALLED_ON_BONDING_CURVE',
+      label: 'Over 2h old, still on bonding curve',
+      severity: 'medium',
+      details: 'Did not graduate to Raydium within 2 hours — suggests low organic demand.',
+    });
+  }
+
+  return flags;
+}
