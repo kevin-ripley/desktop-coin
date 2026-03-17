@@ -2,6 +2,9 @@ import { useState, useEffect } from 'react';
 import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { format } from 'date-fns';
+import { HeaderWallet } from './components/HeaderWallet';
+import { useWallet } from '@solana/wallet-adapter-react'; // Needed to check connection status
+import '@solana/wallet-adapter-react-ui/styles.css';
 
 interface Coin {
   id: number;
@@ -121,8 +124,6 @@ const mockCoins: Coin[] = [
 ];
 
 export function App() {
-  const [walletAddress, setWalletAddress] = useState<string>("");
-  const [isConnected, setIsConnected] = useState(false);
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
   const [coins, setCoins] = useState<Coin[]>(mockCoins);
   const [activeTab, setActiveTab] = useState<'scanner' | 'trades' | 'ai' | 'portfolio'>('scanner');
@@ -133,6 +134,7 @@ export function App() {
   const [isScanning, setIsScanning] = useState(true);
   const [analysis, setAnalysis] = useState("");
   const [confidence, setConfidence] = useState(0);
+  const { connected } = useWallet();
 
   // Simulate live updates
   useEffect(() => {
@@ -141,7 +143,7 @@ export function App() {
         const newAge = Math.min(coin.age + 0.1, 60);
         const volatility = coin.age < 2 ? 0.15 : 0.04;
         const newPrice = Math.max(0.00001, coin.price * (1 + (Math.random() - 0.5) * volatility));
-        
+
         return {
           ...coin,
           age: newAge,
@@ -159,19 +161,12 @@ export function App() {
     return () => clearInterval(interval);
   }, []);
 
-  const connectWallet = () => {
-    const fakeAddress = "7xK9pQ2mN8vL3xR5tY7uI9oP0qW2eR4tY6uI8oP";
-    setWalletAddress(fakeAddress);
-    setIsConnected(true);
-    setModalMessage("Phantom Wallet Connected Successfully");
-    setShowModal(true);
-  };
 
   const copyAddress = (address: string) => {
     navigator.clipboard.writeText(address);
     setModalMessage("Coin address copied! Monitoring triggered.");
     setShowModal(true);
-    
+
     const coin = coins.find(c => c.address === address);
     if (coin && coin.age < 1.5) {
       handleQuickBuy(coin);
@@ -183,36 +178,50 @@ export function App() {
   };
 
   const handleQuickBuy = (coin: Coin) => {
-    setIsBuying(true);
-    setTimeout(() => {
-      const newTrade: Trade = {
-        id: Date.now(),
-        coinName: coin.name,
-        type: 'buy',
-        amountSol: 0.1,
-        entryPrice: coin.price,
-        currentPrice: coin.price,
-        pnl: 0,
-        timestamp: new Date()
-      };
-      setTrades(prev => [newTrade, ...prev]);
-      
-      setModalMessage(`Auto-bought 0.1 SOL of ${coin.name}!\nSL: 25% | TP: 100%`);
-      setShowModal(true);
-      setIsBuying(false);
-      
-      // Simulate SL/TP
+    // Hard Gate: Check if LIVE mode is enabled in your .env file
+    const isLive = (import.meta as any).env.VITE_TRADING_MODE === 'LIVE';
+
+    if (!isLive) {
+      console.log("Running in SIMULATION mode as per safety guidelines.");
+      setIsBuying(true); // Shows "TRANSACTING..." on the button
+
+      // Simulation delay (1.2 seconds)
       setTimeout(() => {
-        const updatedTrade = {...newTrade, currentPrice: coin.price * 1.6, pnl: 60 };
-        setTrades(prev => prev.map(t => t.id === newTrade.id ? updatedTrade : t));
-      }, 8000);
-    }, 1200);
+        const newTrade: Trade = {
+          id: Date.now(),
+          coinName: coin.name,
+          type: 'buy',
+          amountSol: 0.1, // Fixed test amount
+          entryPrice: coin.price,
+          currentPrice: coin.price,
+          pnl: 0,
+          timestamp: new Date()
+        };
+
+        // Updates the 'Portfolio' and 'Trades' tabs locally
+        setTrades(prev => [newTrade, ...prev]);
+
+        setModalMessage(`SIMULATION: Bought 0.1 SOL of ${coin.name}!\nSL: 25% | TP: 100%`);
+        setShowModal(true);
+        setIsBuying(false);
+
+        // Simulate a price change after 8 seconds to show PnL
+        setTimeout(() => {
+          const updatedTrade = { ...newTrade, currentPrice: coin.price * 1.6, pnl: 60 };
+          setTrades(prev => prev.map(t => t.id === newTrade.id ? updatedTrade : t));
+        }, 8000);
+      }, 1200);
+
+      return;
+    }
+    // If you ever add real trading code, it would go below this line
+    // console.log("Executing REAL trade on Mainnet...");
   };
 
   const generateAIAnalysis = (coin: Coin) => {
     let score = 65;
     let text = "";
-    
+
     if (coin.age < 2) {
       score += 25;
       text += "EXTREMELY FRESH LAUNCH. High volatility expected. ";
@@ -220,7 +229,7 @@ export function App() {
       score -= 15;
       text += "Mature coin with established holders. ";
     }
-    
+
     if (coin.devHold < 5) {
       score += 18;
       text += "Low dev holdings reduces rug risk. ";
@@ -228,7 +237,7 @@ export function App() {
       score -= 22;
       text += "High dev holdings - potential exit scam risk. ";
     }
-    
+
     if (coin.bundlePct < 20) {
       score += 20;
       text += "No significant bundling detected via SOLSCAN. ";
@@ -236,30 +245,30 @@ export function App() {
       score -= 30;
       text += "High bundler percentage - likely sniped by insiders. ";
     }
-    
+
     if (coin.top10 < 35) {
       score += 12;
       text += "Healthy distribution among holders. ";
     }
-    
+
     if (coin.volume5m > 100000) {
       score += 15;
       text += "Strong early volume indicates good interest. ";
     }
-    
+
     const finalScore = Math.min(98, Math.max(22, score));
     setConfidence(finalScore);
-    
+
     const verdict = finalScore > 75 ? "STRONG BUY" : finalScore > 55 ? "CAUTIOUS BUY" : "AVOID - HIGH RISK";
-    
+
     const aiText = `${verdict}\n\n${text}\n\nAI Model v0.8.2 trained on 12,459 previous launches.\nSentiment from Twitter/X: Positive (+12%)\nRecommendation: Enter at current MC if score >65. Target 3-8x. Stop loss at -28%.`;
-    
+
     setAnalysis(aiText);
   };
-
   const buyCoin = (coin: Coin) => {
-    if (!isConnected) {
-      setModalMessage("Please connect wallet first");
+    // Change '!isConnected' to '!connected'
+    if (!connected) {
+      setModalMessage("Please connect your Phantom wallet to simulate or execute trades.");
       setShowModal(true);
       return;
     }
@@ -281,7 +290,7 @@ export function App() {
               <Zap className="w-5 h-5 text-black" />
             </div>
             <div>
-              <div className="font-bold text-2xl tracking-tighter">MEMESNIPER</div>
+              <div className="font-bold text-2xl tracking-tighter">CRYPTO COIN ANALYSIS</div>
               <div className="text-[10px] text-zinc-500 -mt-1">AI POWERED</div>
             </div>
           </div>
@@ -298,8 +307,8 @@ export function App() {
               <button
                 key={id}
                 onClick={() => setActiveTab(id as any)}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-left transition-all ${activeTab === id 
-                  ? 'bg-white text-zinc-900 shadow-lg' 
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-left transition-all ${activeTab === id
+                  ? 'bg-white text-zinc-900 shadow-lg'
                   : 'hover:bg-zinc-800 text-zinc-400 hover:text-white'}`}
               >
                 <Icon className="w-4 h-4" />
@@ -310,32 +319,22 @@ export function App() {
 
           <div className="mt-10 px-4">
             <div className="text-xs uppercase tracking-widest text-zinc-500 mb-3">CONNECTED WALLET</div>
-            {isConnected ? (
-              <div className="bg-zinc-800 rounded-2xl p-4 text-sm font-mono break-all">
-                {walletAddress.slice(0, 12)}...{walletAddress.slice(-8)}
-              </div>
-            ) : (
-              <button 
-                onClick={connectWallet}
-                className="w-full bg-white hover:bg-zinc-100 transition text-zinc-900 py-3.5 rounded-2xl font-semibold flex items-center justify-center gap-2"
-              >
-                <Wallet className="w-4 h-4" />
-                CONNECT PHANTOM
-              </button>
-            )}
-          </div>
 
-          <div className="mt-auto px-4 pt-8">
-            <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-5 text-xs">
-              <div className="flex justify-between items-center mb-2">
-                <div>SOL BALANCE</div>
-                <div className="text-emerald-400 font-medium">14.83 SOL</div>
-              </div>
-              <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                <div className="h-1.5 w-[65%] bg-gradient-to-r from-emerald-400 to-cyan-400"></div>
-              </div>
-            </div>
+            {/* NEW COMPONENT REPLACES OLD BUTTON/MOCK ADDRESS */}
+            <HeaderWallet />
           </div>
+          {connected && (
+            <div className="mt-auto px-4 pt-8">
+              <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-5 text-xs">
+                <div className="flex justify-between items-center mb-2">
+                  <div>SOL BALANCE</div>
+                  <div className="text-emerald-400 font-medium">14.83 SOL</div>
+                </div>
+                <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                  <div className="h-1.5 w-[65%] bg-gradient-to-r from-emerald-400 to-cyan-400"></div>
+                </div>
+              </div>
+            </div>)}
         </div>
 
         <div className="p-4 border-t border-zinc-800 text-xs text-zinc-500 flex items-center justify-between">
@@ -361,11 +360,11 @@ export function App() {
 
           <div className="flex items-center gap-4">
             <div className="flex items-center bg-zinc-800 rounded-3xl text-sm">
-              <button 
+              <button
                 onClick={() => setIsScanning(!isScanning)}
                 className="px-5 py-1.5 flex items-center gap-2 hover:bg-zinc-700 rounded-3xl transition"
               >
-                {isScanning ? <Pause className="w-3.5 h-3.5"/> : <Play className="w-3.5 h-3.5" />}
+                {isScanning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 <span>{isScanning ? "Pause Scan" : "Start Scan"}</span>
               </button>
             </div>
@@ -386,13 +385,13 @@ export function App() {
             <div>
               <div className="flex justify-between items-end mb-8">
                 <div>
-                  <h1 className="text-4xl font-semibold tracking-tighter">Live Memecoin Scanner</h1>
+                  <h1 className="text-4xl font-semibold tracking-tighter">Live Crypto Coin Scanner</h1>
                   <p className="text-zinc-400 mt-1">Real-time Solana launches • Pump.fun + Raydium</p>
                 </div>
-                
+
                 <div className="flex gap-3">
-                  <input 
-                    type="text" 
+                  <input
+                    type="text"
                     placeholder="Paste coin address to analyze..."
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
@@ -419,48 +418,48 @@ export function App() {
                     <div className="font-semibold">TRENDING LAUNCHES</div>
                     <div className="text-xs text-zinc-400">UPDATED LIVE • {coins.length} coins</div>
                   </div>
-                  
+
                   <div className="divide-y divide-zinc-800">
                     {coins.map(coin => (
-                      <div 
+                      <div
                         key={coin.id}
                         onClick={() => analyzeCoin(coin)}
                         className="px-8 py-5 hover:bg-zinc-800/70 transition flex items-center gap-6 cursor-pointer group"
                       >
                         <img src={coin.image} alt="" className="w-9 h-9 rounded-2xl object-cover ring-1 ring-offset-2 ring-offset-zinc-900 ring-zinc-700" />
-                        
+
                         <div className="flex-1">
                           <div className="flex items-center gap-3">
                             <div className="font-semibold">{coin.name}</div>
                             <div className="text-xs font-mono text-zinc-500">{coin.symbol}</div>
                             {coin.age < 2 && <div className="px-2 py-px text-[10px] bg-orange-500 text-black rounded">NEW</div>}
                           </div>
-                          <div className="text-xs text-zinc-500 font-mono">{coin.address.slice(0,11)}...</div>
+                          <div className="text-xs text-zinc-500 font-mono">{coin.address.slice(0, 11)}...</div>
                         </div>
-                        
+
                         <div className="text-right w-20">
                           <div className="text-xs text-zinc-400">AGE</div>
                           <div className={`font-mono text-sm ${coin.age < 5 ? 'text-orange-400' : 'text-zinc-300'}`}>
                             {coin.age < 1 ? coin.age.toFixed(1) : Math.floor(coin.age)}m
                           </div>
                         </div>
-                        
+
                         <div className="text-right w-24">
                           <div className="text-xs text-zinc-400">MCAP</div>
                           <div className="font-medium text-emerald-400">${(coin.mc / 1000).toFixed(0)}k</div>
                         </div>
-                        
+
                         <div className="text-right w-24">
                           <div className="text-xs text-zinc-400">5M VOL</div>
                           <div className="font-medium">${(coin.volume5m / 1000).toFixed(0)}k</div>
                         </div>
-                        
+
                         <div className="text-right w-20">
                           <div className="text-xs text-zinc-400">HOLDERS</div>
                           <div>{coin.holders}</div>
                         </div>
-                        
-                        <button 
+
+                        <button
                           onClick={(e) => { e.stopPropagation(); copyAddress(coin.address); }}
                           className="ml-auto opacity-40 group-hover:opacity-100 bg-zinc-800 hover:bg-white hover:text-zinc-900 px-4 py-2 rounded-2xl text-xs transition flex items-center gap-1"
                         >
@@ -517,12 +516,12 @@ export function App() {
                               <XAxis dataKey="time" stroke="#3f3f46" />
                               <YAxis stroke="#3f3f46" domain={['dataMin', 'dataMax']} />
                               <Tooltip />
-                              <Line 
-                                type="natural" 
-                                dataKey="price" 
-                                stroke="#22d3ee" 
-                                strokeWidth={2.5} 
-                                dot={false} 
+                              <Line
+                                type="natural"
+                                dataKey="price"
+                                stroke="#22d3ee"
+                                strokeWidth={2.5}
+                                dot={false}
                               />
                             </LineChart>
                           </ResponsiveContainer>
@@ -530,15 +529,15 @@ export function App() {
                       </div>
 
                       <div className="flex gap-3 mt-8">
-                        <button 
+                        <button
                           onClick={() => buyCoin(selectedCoin)}
                           disabled={isBuying}
                           className="flex-1 bg-white text-zinc-950 py-4 rounded-2xl font-semibold flex items-center justify-center gap-2 hover:scale-[1.03] transition disabled:opacity-70"
                         >
                           {isBuying ? "TRANSACTING ON SOLANA..." : "BUY 0.1 SOL"}
                         </button>
-                        
-                        <button 
+
+                        <button
                           onClick={() => {
                             setModalMessage("Stoploss and Take Profit order placed.\nSL @ -25% | TP @ 120%");
                             setShowModal(true);
@@ -564,7 +563,7 @@ export function App() {
                         <div className="flex-1 h-px bg-gradient-to-r from-purple-500/30"></div>
                         <span className="text-xl font-semibold text-white">{confidence}</span>
                       </div>
-                      
+
                       <div className="text-sm whitespace-pre-line leading-relaxed text-zinc-300 font-light">
                         {analysis}
                       </div>
@@ -579,7 +578,7 @@ export function App() {
             <div>
               <h1 className="text-4xl font-semibold tracking-tighter mb-2">Portfolio</h1>
               <p className="text-zinc-400 mb-8">Your active Solana positions</p>
-              
+
               <div className="bg-zinc-900 rounded-3xl p-8">
                 {trades.length > 0 ? (
                   <div className="space-y-4">
@@ -592,14 +591,14 @@ export function App() {
                             <div className="text-xs text-zinc-500">0.1 SOL • {trade.timestamp.toLocaleTimeString()}</div>
                           </div>
                         </div>
-                        
+
                         <div className="text-right">
                           <div className={`font-mono text-xl ${trade.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                             {trade.pnl >= 0 ? '+' : ''}{trade.pnl}%
                           </div>
                           <div className="text-xs text-zinc-400">PNL</div>
                         </div>
-                        
+
                         <div>
                           <div className="text-xs bg-zinc-800 px-6 py-3 rounded-3xl">0.1 SOL</div>
                         </div>
@@ -621,7 +620,7 @@ export function App() {
             <div>
               <div className="max-w-3xl mx-auto">
                 <h1 className="text-4xl font-semibold tracking-tighter mb-6">Trade History</h1>
-                
+
                 <div className="space-y-3">
                   {[...trades, {
                     id: 98123,
@@ -659,7 +658,7 @@ export function App() {
                 <h1 className="text-4xl font-semibold tracking-tighter">AI Decision Engine</h1>
                 <p className="text-zinc-400">Self improving model trained on memecoin behavior</p>
               </div>
-              
+
               <div className="bg-zinc-900 border border-zinc-700 rounded-3xl p-8">
                 <div className="flex justify-between">
                   <div>
@@ -672,7 +671,7 @@ export function App() {
                     <div className="text-xs text-zinc-500">on last 421 trades</div>
                   </div>
                 </div>
-                
+
                 <div className="my-10 border border-dashed border-zinc-700 rounded-3xl p-7 bg-black/30">
                   <div className="text-xs uppercase mb-6 text-zinc-400">RECENT AI LEARNINGS</div>
                   <div className="space-y-6 text-sm">
@@ -696,8 +695,8 @@ export function App() {
                     </div>
                   </div>
                 </div>
-                
-                <button 
+
+                <button
                   onClick={() => {
                     setModalMessage("AI has been retrained with latest 184 launches.\nNew accuracy improved by 3.4%");
                     setShowModal(true);
@@ -722,7 +721,7 @@ export function App() {
       {/* Detail Modal */}
       {showModal && (
         <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50" onClick={() => setShowModal(false)}>
-          <div 
+          <div
             onClick={e => e.stopPropagation()}
             className="bg-zinc-900 rounded-3xl max-w-md w-full mx-4 overflow-hidden"
           >
@@ -734,9 +733,9 @@ export function App() {
                 {modalMessage}
               </div>
             </div>
-            
+
             <div className="border-t border-zinc-700 bg-black/30 px-8 py-5 flex justify-center">
-              <button 
+              <button
                 onClick={() => setShowModal(false)}
                 className="uppercase text-xs tracking-widest px-10 py-3.5 hover:bg-white/5 rounded-2xl"
               >

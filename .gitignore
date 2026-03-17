@@ -48,3 +48,9 @@ Thumbs.db
 *.mov
 *.wmv
 
+#Environment Configs
+VITE_SOLANA_CLUSTER=mainnet-beta        # or devnet for first real transfers
+VITE_RPC_ENDPOINT=                      # leave empty to use default clusterApiUrl
+VITE_TRADING_MODE=SIMULATION           # SIMULATION or LIVE
+VITE_ENABLE_AUTO_BUY=false             # keep this false for now
+

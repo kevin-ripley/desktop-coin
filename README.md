@@ -175,17 +175,20 @@ In React, you need to wrap your app with **ConnectionProvider** and **WalletProv
 Create something like `src/solana/WalletContext.tsx`:
 
 ```tsx
-// src/solana/WalletContext.tsx
-import React, { useMemo } from 'react';
+/import React, { useMemo } from 'react';
 import { ConnectionProvider, WalletProvider } from '@solana/wallet-adapter-react';
 import { WalletModalProvider } from '@solana/wallet-adapter-react-ui';
-import { PhantomWalletAdapter } from '@solana/wallet-adapter-wallets';
-import { clusterName } from './connection';
+// UPDATE: Changed from '@solana/wallet-adapter-wallets' to the specific package
+import { PhantomWalletAdapter } from '@solana/wallet-adapter-phantom'; 
 import { clusterApiUrl } from '@solana/web3.js';
 
-require('@solana/wallet-adapter-react-ui/styles.css'); // or import in your main CSS
+// Ensure styles are imported for the modal to look correct
+import '@solana/wallet-adapter-react-ui/styles.css'; 
 
 export const SolanaWalletContext: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+
+  const clusterName = 'devnet'; // You can change this to 'devnet' or 'testnet' as needed
+  // Use environment variable for RPC if available, otherwise fallback to cluster default
   const endpoint = useMemo(
     () => (import.meta as any).env.VITE_RPC_ENDPOINT || clusterApiUrl(clusterName as any),
     []
@@ -194,13 +197,15 @@ export const SolanaWalletContext: React.FC<{ children: React.ReactNode }> = ({ c
   const wallets = useMemo(
     () => [
       new PhantomWalletAdapter(),
-      // You can add more wallets later if needed
+      // If you want to add Solflare or Ledger later, 
+      // you would import them from their own packages and add them here.
     ],
     []
   );
 
   return (
     <ConnectionProvider endpoint={endpoint}>
+      {/* autoConnect will try to reconnect to the wallet on page refresh */}
       <WalletProvider wallets={wallets} autoConnect>
         <WalletModalProvider>{children}</WalletModalProvider>
       </WalletProvider>
@@ -217,6 +222,7 @@ Then wrap your root component with this.
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import "./index.css";
 import { SolanaWalletContext } from './solana/WalletContext';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
