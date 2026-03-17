@@ -54,3 +54,4 @@ VITE_RPC_ENDPOINT=                      # leave empty to use default clusterApiU
 VITE_TRADING_MODE=SIMULATION           # SIMULATION or LIVE
 VITE_ENABLE_AUTO_BUY=false             # keep this false for now
 
+.env.local
