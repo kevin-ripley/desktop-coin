@@ -33,6 +33,7 @@ from .services import trade_logger as _trade_logger  # registers BotTrade with B
 from .routers import feedback, predict
 from .routers import model as model_router
 from .routers import bot as bot_router
+from .routers import sniper as sniper_router
 from .services.bot_keypair import load_or_generate
 from .services.bot_jupiter import _CLIENT as _jupiter_client
 from .services.bot_rpc import _RPC_CLIENT as _rpc_client
@@ -87,6 +88,7 @@ app.include_router(feedback.router,      prefix="/api", tags=["feedback"])
 app.include_router(predict.router,       prefix="/api", tags=["predict"])
 app.include_router(model_router.router,  prefix="/api", tags=["model"])
 app.include_router(bot_router.router)
+app.include_router(sniper_router.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────

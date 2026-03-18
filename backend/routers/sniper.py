@@ -1,0 +1,131 @@
+"""
+sniper.py
+---------
+FastAPI router for the memecoin sniper bot.
+
+Endpoints:
+  GET  /api/sniper/status       — current sniper state, positions, and stats
+  POST /api/sniper/start        — start the sniper with a config
+  POST /api/sniper/stop         — stop gracefully
+  POST /api/sniper/reset        — stop and wipe all history
+  PATCH /api/sniper/candidates  — frontend pushes token candidates from its scanner
+  GET  /api/sniper/trades       — closed trade history (limit, strategy filter)
+  GET  /api/sniper/logs         — diagnostic log buffer (newest first)
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+from ..services import sniper_service
+
+router = APIRouter(prefix="/api/sniper", tags=["sniper"])
+
+
+# ── Request schemas ─────────────────────────────────────────────────────────
+
+class StartSniperRequest(BaseModel):
+    strategy:            str   = "survivor"   # 'survivor' | 'pregrad' | 'both'
+    position_sol:        float = 0.10
+    stop_loss_pct:       float = 0.15
+    take_profit_pct:     float = 0.50
+    max_positions:       int   = 5
+    max_bot_ratio:       float = 0.70
+    min_holder_count:    int   = 30
+    max_risk_score:      float = 55.0
+    min_liquidity_usd:   float = 5_000.0
+    interval_ms:         int   = 5_000
+    require_revoked_mint: bool = True
+
+
+class CandidateSchema(BaseModel):
+    mint:             str
+    symbol:           str   = "???"
+    name:             str   = ""
+    mc_usd:           float = 0.0
+    price_usd:        float = 0.0
+    volume_5m_usd:    float = 0.0
+    volume_h1_usd:    float = 0.0
+    volume_h6_usd:    float = 0.0
+    bot_volume_ratio: float = 0.0
+    holder_count:     int   = 0
+    liquidity_usd:    float = 0.0
+    age_seconds:      int   = 0
+    risk_score:       float = 100.0
+    mint_revoked:     bool  = False
+    has_socials:      bool  = False
+    lp_locked:        bool  = False
+    dev_hold_pct:     float = 0.0
+    price_change_5m:  float = 0.0
+    price_change_h1:  float = 0.0
+    buy_pressure_h1:  float = 0.5
+
+
+class UpdateCandidatesRequest(BaseModel):
+    candidates: list[CandidateSchema]
+
+
+# ── Endpoints ───────────────────────────────────────────────────────────────
+
+@router.get("/status")
+def sniper_status() -> dict:
+    """Return full sniper state: running status, open positions, stats."""
+    return sniper_service.get_state()
+
+
+@router.post("/start")
+def start_sniper(req: StartSniperRequest) -> dict:
+    """Start the sniper with the given configuration."""
+    return sniper_service.start_sniper(req.model_dump())
+
+
+@router.post("/stop")
+def stop_sniper() -> dict:
+    """Stop the sniper gracefully and return final stats."""
+    return sniper_service.stop_sniper()
+
+
+@router.post("/reset")
+def reset_sniper() -> dict:
+    """Stop the sniper and clear all positions, trades, and logs."""
+    return sniper_service.reset_sniper()
+
+
+@router.patch("/candidates")
+def update_candidates(req: UpdateCandidatesRequest) -> dict:
+    """
+    Frontend pushes its current scanner token list here every poll cycle.
+    The sniper service evaluates these against its entry filters.
+    """
+    raw_list = [c.model_dump() for c in req.candidates]
+    return sniper_service.update_candidates(raw_list)
+
+
+@router.get("/trades")
+def get_trades(
+    limit:    int           = 100,
+    strategy: Optional[str] = None,
+) -> dict:
+    """
+    Return closed trade history.
+    Optional filter: strategy='survivor' | 'pregrad'
+    """
+    state = sniper_service.get_state()
+    trades = state["closed_trades"]
+
+    if strategy:
+        trades = [t for t in trades if t.get("strategy") == strategy]
+
+    return {
+        "trades": trades[-limit:],
+        "total":  len(trades),
+        "stats":  state["stats"],
+    }
+
+
+@router.get("/logs")
+def get_logs(limit: int = 200) -> dict:
+    """Return diagnostic log buffer, newest first."""
+    return {"logs": sniper_service.get_logs(limit=limit)}

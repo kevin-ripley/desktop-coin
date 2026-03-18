@@ -5,6 +5,7 @@ import { format } from 'date-fns';
 import { HeaderWallet } from './components/HeaderWallet';
 import { RealBalancePanel } from './components/RealBalancePanel';
 import { JupiterBotPage } from './components/JupiterBotPage';
+import SniperBotPage from './components/SniperBotPage';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
 import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
@@ -106,7 +107,7 @@ function fmtPrice(p: number): string {
 
 export function App() {
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
-  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio' | 'bot'>('scanner');
+  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio' | 'bot' | 'sniper'>('scanner');
   const [trades, setTrades] = useState<Trade[]>([]);
   const [isBuying, setIsBuying] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -319,6 +320,7 @@ export function App() {
               { id: 'trades', label: 'My Trades', icon: Target },
               { id: 'ai', label: 'AI Lab', icon: Brain },
               { id: 'bot', label: 'Trading Bot', icon: Bot },
+              { id: 'sniper', label: 'Sniper Bot', icon: Target },
             ].map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
@@ -1371,6 +1373,12 @@ export function App() {
           {activeTab === 'bot' && (
             <div className="max-w-5xl mx-auto">
               <JupiterBotPage coins={coins} />
+            </div>
+          )}
+
+          {activeTab === 'sniper' && (
+            <div className="max-w-5xl mx-auto">
+              <SniperBotPage coins={coins} />
             </div>
           )}
         </div>
