@@ -21,6 +21,25 @@ function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
   return fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT) });
 }
 
+// ── ML circuit breaker ─────────────────────────────────────────────────────
+// After 3 consecutive non-OK responses from /api/predict, back off for 5 min.
+// This suppresses repeated 503 console spam when the model isn't trained yet.
+
+const ML_BACKOFF_MS = 5 * 60_000; // 5 minutes
+let mlFailCount   = 0;
+let mlNextRetryAt = 0;
+
+function mlCircuitOpen(): boolean {
+  if (mlNextRetryAt > 0 && Date.now() < mlNextRetryAt) return true; // still in backoff
+  return false;
+}
+
+function onMlSuccess() { mlFailCount = 0; mlNextRetryAt = 0; }
+function onMlFailure() {
+  mlFailCount++;
+  if (mlFailCount >= 3) mlNextRetryAt = Date.now() + ML_BACKOFF_MS;
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 /** Convert camelCase EngineFeatures to snake_case for the Python backend. */
@@ -143,6 +162,7 @@ export async function reportAnalysisToBackend(
   predictedCategory: string,
   modelVersion: string,
   flagCodes: string[],
+  knownOutcome: string = 'unknown',
 ): Promise<void> {
   try {
     await fetchWithTimeout(`${BACKEND}/api/feedback`, {
@@ -155,7 +175,7 @@ export async function reportAnalysisToBackend(
         risk_score:         riskScore,
         confidence_score:   confidenceScore,
         analysis_timestamp: Date.now(),
-        outcome:            'unknown',
+        outcome:            knownOutcome,
         outcome_notes:      '',
         model_version:      modelVersion,
         flag_codes:         flagCodes,
@@ -173,6 +193,7 @@ export async function getMLPrediction(
   mintAddress: string,
   feats: EngineFeatures,
 ): Promise<MLPrediction | null> {
+  if (mlCircuitOpen()) return null; // in backoff — skip silently
   try {
     const res = await fetchWithTimeout(`${BACKEND}/api/predict`, {
       method:  'POST',
@@ -182,8 +203,9 @@ export async function getMLPrediction(
         features:     featuresToSnake(feats),
       }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) { onMlFailure(); return null; }
     const data = await res.json();
+    onMlSuccess();
     return {
       mintAddress:         data.mint_address,
       rugProbability:      data.rug_probability,

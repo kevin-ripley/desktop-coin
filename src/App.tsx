@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2, Upload } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { format } from 'date-fns';
@@ -25,6 +25,9 @@ import {
 import { useWallet } from '@solana/wallet-adapter-react';
 import '@solana/wallet-adapter-react-ui/styles.css';
 import { TradeImportModal } from './components/TradeImportModal';
+import { BotControlPanel } from './components/BotControlPanel';
+import { useBotEngine } from './hooks/useBotEngine';
+import { useDexScreenerFeed } from './hooks/useDexScreenerFeed';
 import {
   loadImportedTrades,
   saveImportedTrades,
@@ -62,6 +65,7 @@ export interface Coin {
   vTokenReserves?: number;
   quickRiskScore?: number;  // fast score from engine, set on WS arrival
   isManualLookup?: boolean; // true when loaded via CA paste, not live feed
+  fromDexFeed?: boolean;    // true when sourced from useDexScreenerFeed (not pump.fun WS)
 }
 
 interface Trade {
@@ -138,16 +142,31 @@ export function App() {
   // Live pump.fun data — replaces all mock coin state and fake price intervals
   const { coins, isLoading: coinsLoading, error: coinsError, wsConnected, refreshCountdown, forceRefresh } = usePumpFunCoins();
 
-  // Keep selectedCoin in sync with the live coins array so price/MC stay current
+  // DexScreener feed — already-trading Solana memecoins (polls every 60s)
+  const { dexCoins, forceRefresh: dexForceRefresh } = useDexScreenerFeed();
+
+  // Merged coin list: pump.fun (newest first) + DexScreener feed (deduplicated by address)
+  // pump.fun coins take priority — they have live trade event updates via WS
+  const allCoins = useMemo(() => {
+    if (dexCoins.length === 0) return coins;
+    const pumpMints = new Set(coins.map(c => c.address));
+    const uniqueDex = dexCoins.filter(c => !pumpMints.has(c.address));
+    return [...coins, ...uniqueDex];
+  }, [coins, dexCoins]);
+
+  // Keep selectedCoin in sync with the live allCoins array so price/MC stay current
   useEffect(() => {
     if (!selectedCoin) return;
-    const live = coins.find(c => c.address === selectedCoin.address);
+    const live = allCoins.find(c => c.address === selectedCoin.address);
     if (!live) return;
     // Only update if something meaningful changed to avoid re-triggering analysis
     if (live.price !== selectedCoin.price || live.mc !== selectedCoin.mc) {
       setSelectedCoin(live);
     }
-  }, [coins]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [allCoins]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Autonomous paper-trading bot engine — now sees pump.fun + DexScreener coins
+  const botEngine = useBotEngine(allCoins);
 
   // AI engine analysis for the selected coin
   const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError } = useRiskAnalysis(selectedCoin);
@@ -163,8 +182,8 @@ export function App() {
   const RISK_FILTER_THRESHOLD = 60;
   const MIN_MC_HIGH_CONFIDENCE = 18_000;
   const displayedCoins = showAllCoins
-    ? coins
-    : coins.filter(coin => {
+    ? allCoins
+    : allCoins.filter(coin => {
         // Gate 1: minimum market cap
         if (coin.mc < MIN_MC_HIGH_CONFIDENCE) return false;
         // Gate 2: risk score
@@ -183,7 +202,7 @@ export function App() {
     setModalMessage("Coin address copied! Monitoring triggered.");
     setShowModal(true);
 
-    const coin = coins.find(c => c.address === address);
+    const coin = allCoins.find(c => c.address === address);
     if (coin && coin.age < 1.5) {
       handleQuickBuy(coin);
     } else if (coin) {
@@ -315,7 +334,10 @@ export function App() {
             {/* NEW COMPONENT REPLACES OLD BUTTON/MOCK ADDRESS */}
             <HeaderWallet />
           </div>
-          <div className="mt-auto px-4 pt-8">
+          <div className="mt-6 px-4">
+            <BotControlPanel engine={botEngine} />
+          </div>
+          <div className="mt-4 px-4 pb-4">
             <RealBalancePanel />
           </div>
         </div>
@@ -383,8 +405,8 @@ export function App() {
                           const val = (e.target as HTMLInputElement).value.trim();
                           if (!val) return;
                           setLookupError(null);
-                          // Check live feed first
-                          const found = coins.find(c => c.address === val || c.address.startsWith(val));
+                          // Check live feed first (pump.fun + DexScreener)
+                          const found = allCoins.find(c => c.address === val || c.address.startsWith(val));
                           if (found) {
                             setSelectedCoin(found);
                             setActiveTab('analysis');
@@ -444,7 +466,7 @@ export function App() {
                     <div className="flex items-center gap-3">
                       {!coinsLoading && !coinsError && (
                         <button
-                          onClick={forceRefresh}
+                          onClick={() => { forceRefresh(); dexForceRefresh(); }}
                           title="Refresh market cap data from DexScreener"
                           className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-800 hover:bg-zinc-700 transition text-[10px] text-zinc-400 hover:text-white"
                         >
@@ -460,7 +482,7 @@ export function App() {
                           ? <span className="animate-pulse">CONNECTING…</span>
                           : coinsError
                           ? '⚠ STREAM ERROR'
-                          : `LIVE • ${displayedCoins.length}/${coins.length} coins`}
+                          : `LIVE • ${displayedCoins.length}/${allCoins.length} coins`}
                       </div>
                     </div>
                   </div>
@@ -498,7 +520,8 @@ export function App() {
                           <div className="flex items-center gap-2 flex-wrap">
                             <div className="font-semibold">{coin.name}</div>
                             <div className="text-xs font-mono text-zinc-500">{coin.symbol}</div>
-                            {coin.age < 2 && <div className="px-2 py-px text-[10px] bg-orange-500 text-black rounded font-bold">NEW</div>}
+                            {coin.age < 2 && !coin.fromDexFeed && <div className="px-2 py-px text-[10px] bg-orange-500 text-black rounded font-bold">NEW</div>}
+                            {coin.fromDexFeed && <div className="px-2 py-px text-[10px] bg-sky-900 text-sky-300 rounded font-mono">DEX</div>}
                             {coin.isGraduated && <div className="px-2 py-px text-[10px] bg-purple-600 text-white rounded">GRAD</div>}
                             {coin.isKingOfHill && <div className="px-2 py-px text-[10px] bg-yellow-500 text-black rounded">KING</div>}
                             {coin.quickRiskScore !== undefined && (
@@ -570,7 +593,7 @@ export function App() {
                       const val = (e.target as HTMLInputElement).value.trim();
                       if (!val) return;
                       setLookupError(null);
-                      const found = coins.find(c => c.address === val || c.address.startsWith(val));
+                      const found = allCoins.find(c => c.address === val || c.address.startsWith(val));
                       if (found) {
                         setSelectedCoin(found);
                         (e.target as HTMLInputElement).value = '';
@@ -716,7 +739,7 @@ export function App() {
                       <div className="bg-zinc-900 rounded-3xl p-5 border border-zinc-800">
                         <div className="text-xs uppercase tracking-widest text-zinc-500 mb-3">Price History</div>
                         <div className="h-44">
-                          <ResponsiveContainer width="100%" height="100%">
+                          <ResponsiveContainer width="100%" height="100%" debounce={50}>
                             <LineChart data={selectedCoin.priceHistory}>
                               <CartesianGrid strokeDasharray="2 2" stroke="#27272a" />
                               <XAxis dataKey="time" stroke="#3f3f46" tick={{ fontSize: 10 }} />
@@ -1343,7 +1366,7 @@ export function App() {
 
         {/* Status Footer */}
         <div className="h-11 bg-zinc-900 border-t border-zinc-800 text-xs text-zinc-500 flex items-center px-8 justify-between font-mono">
-          <div>PUMP.FUN SCANNER • {coins.length} coins loaded</div>
+          <div>SCANNER • {coins.length} pump.fun + {dexCoins.length} dex • {allCoins.length} total</div>
           <div className="flex items-center gap-2">
             <div className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
             {wsConnected ? 'WS LIVE' : 'WS RECONNECTING…'}

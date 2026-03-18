@@ -28,8 +28,10 @@ load_dotenv()
 # from the project root, which is the recommended invocation.
 from .db.database import engine
 from .db import models as _models
+from .services import trade_logger as _trade_logger  # registers BotTrade with Base
 from .routers import feedback, predict
 from .routers import model as model_router
+from .routers import bot as bot_router
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────
@@ -75,6 +77,7 @@ app.add_middleware(
 app.include_router(feedback.router,      prefix="/api", tags=["feedback"])
 app.include_router(predict.router,       prefix="/api", tags=["predict"])
 app.include_router(model_router.router,  prefix="/api", tags=["model"])
+app.include_router(bot_router.router,    prefix="/api", tags=["bot"])
 
 
 # ── Health check ─────────────────────────────────────────────────────────

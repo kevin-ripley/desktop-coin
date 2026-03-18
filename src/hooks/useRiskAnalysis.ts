@@ -15,6 +15,7 @@ import {
   reportAnalysisToBackend,
   type MLPrediction,
 } from '../services/backendService';
+import { loadFeedback } from '../engine/feedback';
 
 /** Blend rule-based scores with ML prediction when backend has enough data. */
 function blendWithML(base: RiskResult, ml: MLPrediction): RiskResult {
@@ -106,6 +107,10 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
         // Step 4: backend ML prediction (runs in parallel with Ollama)
         // - If model is trained, blend ML probability with rule-based scores
         // - Also reports features to backend so it can train on this coin later
+        // Look up any previously recorded outcome for this coin in localStorage
+        const existingOutcome = loadFeedback()
+          .find(e => e.mintAddress === selectedCoin.address)?.outcome ?? 'unknown';
+
         const [mlPred] = await Promise.all([
           getMLPrediction(selectedCoin.address, fullFeats),
           reportAnalysisToBackend(
@@ -117,6 +122,7 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
             fullResult.category,
             fullResult.modelVersion,
             fullResult.flags.map((f) => f.code),
+            existingOutcome,
           ),
         ]);
 

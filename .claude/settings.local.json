@@ -17,7 +17,16 @@
       "WebFetch(domain:info.solscan.io)",
       "WebFetch(domain:ollama.com)",
       "Bash(ollama list:*)",
-      "Bash(node_modules \")"
+      "Bash(node_modules \")",
+      "WebFetch(domain:docs.coingecko.com)",
+      "WebFetch(domain:www.coingecko.com)",
+      "WebFetch(domain:docs.birdeye.so)",
+      "Bash(curl -s http://localhost:8000/api/model/status)",
+      "Bash(curl -s http://localhost:8000/api/health)",
+      "Bash(curl -s -X POST http://localhost:8000/api/model/train)",
+      "Bash(curl -s \"http://localhost:8000/api/feedback?limit=5\")",
+      "Bash(python -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(f''''is_trained={d[\"\"is_trained\"\"]} samples={d[\"\"training_samples\"\"]} labeled={d[\"\"labeled_samples\"\"]} bad_rate={d[\"\"bad_outcome_rate\"\"]} version={d[\"\"model_version\"\"]}''''\\)\")",
+      "Bash(python -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(f''''is_trained={d[\"\"is_trained\"\"]} labeled={d[\"\"labeled_samples\"\"]} training_samples={d[\"\"training_samples\"\"]}''''\\)\")"
     ]
   }
 }

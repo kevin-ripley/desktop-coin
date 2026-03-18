@@ -69,11 +69,11 @@ const SOL_PRICE_URL =
  */
 const CORS_SAFE_HOSTS = new Set([
   'ipfs.io',
-  'cloudflare-ipfs.com',
   'gateway.pinata.cloud',
   'nftstorage.link',
   'arweave.net',
   'cf-ipfs.com',
+  'dweb.link',
 ]);
 
 /** Returns true if the URL's hostname is in the CORS-safe whitelist or is a Pinata subdomain. */
@@ -89,8 +89,7 @@ function isCorsAllowed(url: string): boolean {
 /** Convert ipfs:// or ar:// URIs to a public HTTP gateway URL. */
 function resolveUri(uri: string): string {
   if (uri.startsWith('ipfs://')) {
-    // Use Cloudflare's IPFS gateway — more reliable and CORS-open
-    return 'https://cloudflare-ipfs.com/ipfs/' + uri.slice(7);
+    return 'https://ipfs.io/ipfs/' + uri.slice(7);
   }
   if (uri.startsWith('ar://')) {
     return 'https://arweave.net/' + uri.slice(5);

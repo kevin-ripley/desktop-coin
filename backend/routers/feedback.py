@@ -74,10 +74,16 @@ def _upsert_entry(
     )
 
     if existing is not None:
-        # Update all mutable fields
         for k, v in row_data.items():
-            if k != "mint_address":
-                setattr(existing, k, v)
+            if k == "mint_address":
+                continue
+            # Never wipe features with null — preserve whatever was stored first
+            if k == "features_json" and v is None and existing.features_json is not None:
+                continue
+            # Never downgrade a known outcome back to "unknown"
+            if k == "outcome" and v == "unknown" and existing.outcome != "unknown":
+                continue
+            setattr(existing, k, v)
         return entry.mint_address, False
     else:
         row = TrainingEntry(**row_data)

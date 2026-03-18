@@ -41,36 +41,92 @@ interface DexPair {
 }
 
 /**
- * Build a price history timeline from DexScreener priceChange data.
- * Gives the chart meaningful shape when we only have a snapshot (CA lookup).
- * Points: -24h → -6h → -1h → -5m → now
+ * Build a dense price history from DexScreener % change snapshots.
+ *
+ * The raw DexScreener API gives only 4 percentage snapshots
+ * (-24h, -6h, -1h, -5m) which reconstruct to at most 5 price anchors.
+ * With only 5 points, EMA-25 and EMA-75 are seeded from the same tiny SMA
+ * and never meaningfully diverge — crossovers are unreliable and the Trading
+ * Mindset Step 1 (EMA slope) almost never fires.
+ *
+ * Fix: linearly interpolate between each pair of anchors so the EMA and
+ * RSI calculations have 20+ price points to work with. The intermediate
+ * points are honest linear fills — no fabricated volatility — they simply
+ * give the exponential smoothers time to converge to proper values.
+ *
+ * Interpolation density (proportional to time gap between anchors):
+ *   -24h → -6h  (18 h gap) → 8 intermediate points  ≈ every 2.3 h
+ *   -6h  → -1h  (5 h gap)  → 4 intermediate points  ≈ every 1 h
+ *   -1h  → -5m  (55 m gap) → 5 intermediate points  ≈ every 11 m
+ *   -5m  → now  (5 m gap)  → 2 intermediate points  ≈ every 2.5 m
+ *
+ * Maximum output: ~24 points from 5 anchors (before deduplication of flat segments).
+ * Adjacent near-duplicate points are removed so a flat price range doesn't
+ * pad the array with noise.
  */
-function buildPriceHistoryFromChanges(
+export function buildPriceHistoryFromChanges(
   currentPrice: number,
   changes: { m5?: number; h1?: number; h6?: number; h24?: number },
 ): { time: string; price: number }[] {
   if (currentPrice <= 0) return [{ time: 'now', price: 0 }];
 
-  const points: { time: string; price: number }[] = [];
+  // ── 1. Build anchor points ──────────────────────────────────────────────
+  // price N periods ago = currentPrice / (1 + pct/100)
+  type Anchor = { label: string; minutesAgo: number; price: number };
+  const anchors: Anchor[] = [];
 
-  // Work backwards: price N periods ago = currentPrice / (1 + pct/100)
-  const add = (label: string, pct: number | undefined) => {
+  const addAnchor = (label: string, minutesAgo: number, pct: number | undefined) => {
     if (pct == null || !isFinite(pct)) return;
     const pastPrice = currentPrice / (1 + pct / 100);
-    if (pastPrice > 0) points.push({ time: label, price: pastPrice });
+    if (pastPrice > 0) anchors.push({ label, minutesAgo, price: pastPrice });
   };
 
-  add('-24h', changes.h24);
-  add('-6h',  changes.h6);
-  add('-1h',  changes.h1);
-  add('-5m',  changes.m5);
+  addAnchor('-24h', 24 * 60, changes.h24);
+  addAnchor('-6h',  6 * 60,  changes.h6);
+  addAnchor('-1h',  60,      changes.h1);
+  addAnchor('-5m',  5,       changes.m5);
+  anchors.push({ label: 'now', minutesAgo: 0, price: currentPrice });
 
-  // Always include the current snapshot as the last point
-  points.push({ time: 'now', price: currentPrice });
+  // Need at least 2 anchors to interpolate; otherwise return what we have
+  if (anchors.length < 2) return [{ time: 'now', price: currentPrice }];
 
-  // Deduplicate — drop points with the same price as adjacent (flat line = no data)
-  return points.filter((pt, i) =>
-    i === 0 || Math.abs(pt.price - points[i - 1].price) / points[i - 1].price > 0.0001
+  // ── 2. Interpolate between adjacent anchors ─────────────────────────────
+  const result: { time: string; price: number }[] = [];
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const from    = anchors[i];
+    const to      = anchors[i + 1];
+    const gapMin  = from.minutesAgo - to.minutesAgo;
+
+    // Add the opening anchor of this segment
+    result.push({ time: from.label, price: from.price });
+
+    // Choose interpolation density based on gap size
+    const steps =
+      gapMin >= 1000 ? 8 :   // ≥ ~17 h  (the -24h→-6h segment)
+      gapMin >= 250  ? 4 :   // ≥ ~4 h   (the -6h→-1h segment)
+      gapMin >= 30   ? 5 :   // ≥ 30 m   (the -1h→-5m segment)
+                       2;    // < 30 m   (the -5m→now segment)
+
+    for (let s = 1; s <= steps; s++) {
+      const fraction    = s / (steps + 1);
+      const interpPrice = from.price + (to.price - from.price) * fraction;
+      const minsAgo     = from.minutesAgo - gapMin * fraction;
+
+      const label = minsAgo >= 60
+        ? `-${Math.round(minsAgo / 60)}h`
+        : `-${Math.round(minsAgo)}m`;
+
+      result.push({ time: label, price: interpPrice });
+    }
+  }
+
+  // Add the final anchor (now)
+  result.push({ time: 'now', price: currentPrice });
+
+  // ── 3. Remove near-duplicate adjacent points (flat price = no new info) ─
+  return result.filter((pt, i) =>
+    i === 0 || Math.abs(pt.price - result[i - 1].price) / result[i - 1].price > 0.0001
   );
 }
 

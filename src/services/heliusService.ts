@@ -46,12 +46,16 @@ export function getHeliusBetaUrl(): string {
   return appendKey(HELIUS_BETA_BASE);
 }
 
-/** All available Helius RPC URLs, deduplicated. */
+/**
+ * Active Helius RPC URLs for fetch calls.
+ *
+ * beta.helius-rpc.com does not send CORS headers, so browser preflight
+ * requests are blocked when it is included. Use only the stable mainnet
+ * URL for all direct fetch() calls from the browser.
+ */
 function getActiveUrls(): string[] {
   const mainnet = getHeliusRpcUrl();
-  if (mainnet === FALLBACK_RPC) return [FALLBACK_RPC];
-  const beta = getHeliusBetaUrl();
-  return beta !== mainnet ? [beta, mainnet] : [mainnet];
+  return [mainnet];
 }
 
 // ── Connection (used by @solana/web3.js RPC calls in onChain.ts) ──────────

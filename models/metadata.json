@@ -1,21 +1,21 @@
 {
   "is_trained": false,
-  "model_version": "2.0.0-xgboost-20",
-  "training_samples": 20,
-  "labeled_samples": 0,
-  "bad_outcome_rate": 0.6,
-  "last_trained_at": "2026-03-17T18:39:43.667007",
+  "model_version": "2.0.0-xgboost-337",
+  "training_samples": 337,
+  "labeled_samples": 13,
+  "bad_outcome_rate": 0.9614,
+  "last_trained_at": "2026-03-18T02:17:27.748257",
   "feature_importance": {
-    "dev_hold_pct": 0.3018,
-    "market_cap_log": 0.2979,
-    "age_minutes_log": 0.2249,
-    "holder_count_log": 0.1115,
-    "volume_5m_log": 0.0639,
     "mint_authority_active": 0.0,
     "freeze_authority_active": 0.0,
     "lp_locked": 0.0,
     "lp_owned_by_dev": 0.0,
     "top10_holder_pct": 0.0,
+    "dev_hold_pct": 0.0,
+    "holder_count_log": 0.0,
+    "age_minutes_log": 0.0,
+    "market_cap_log": 0.0,
+    "volume_5m_log": 0.0,
     "bot_volume_ratio": 0.0,
     "max_drawdown_1h": 0.0,
     "has_twitter": 0.0,
@@ -28,9 +28,7 @@
     "prior_launch_max_mcap_log": 0.0,
     "dev_hold_pct_high": 0.0,
     "top10_concentrated": 0.0,
-    "has_social": 0.0,
-    "lp_risk": 0.0,
-    "age_bucket": 0.0
+    "has_social": 0.0
   },
-  "accuracy_estimate": null
+  "accuracy_estimate": 0.5
 }
