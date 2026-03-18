@@ -34,6 +34,8 @@ from .routers import feedback, predict
 from .routers import model as model_router
 from .routers import bot as bot_router
 from .services.bot_keypair import load_or_generate
+from .services.bot_jupiter import _CLIENT as _jupiter_client
+from .services.bot_rpc import _RPC_CLIENT as _rpc_client
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────
@@ -48,6 +50,9 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     # Load (or generate) the bot signing keypair on startup
     load_or_generate()
     yield
+    # Clean shutdown — close shared HTTP clients so connections drain gracefully
+    await _jupiter_client.aclose()
+    await _rpc_client.aclose()
 
 
 # ── App ───────────────────────────────────────────────────────────────────

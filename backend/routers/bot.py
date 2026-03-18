@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from ..db.database import get_db
 from ..services import bot_service
+from ..services.bot_service import get_logs
 from ..services.bot_keypair import get_public_key_str
 from ..services.trade_logger import upsert_trade, get_trades, get_stats, BotTrade
 
@@ -35,20 +36,37 @@ router = APIRouter(prefix="/api/bot", tags=["bot"])
 # ── Arbitrage bot request schema ────────────────────────────────────────────
 
 class StartBotRequest(BaseModel):
-    input_mint:               str   = bot_service.SOL_MINT
-    output_mint:              str   = bot_service.USDC_MINT
-    input_amount_sol:         float = 0.01
-    slippage_bps:             int   = 50
-    dynamic_slippage_max_bps: int   = 300
-    priority_fee_level:       str   = "medium"
-    min_profit_lamports:      int   = 1_000
-    max_price_impact_pct:     float = 1.0
-    min_sol_reserve_lamports: int   = 50_000
-    max_consecutive_errors:   int   = 10
-    tp_lamports:              int   = 0
-    sl_lamports:              int   = 0
-    use_jito:                 bool  = False
-    interval_ms:              int   = 10_000
+    # Strategy
+    strategy:                 str        = "crossdex"   # 'roundtrip' | 'crossdex' | 'lst'
+
+    # Trading pair (roundtrip)
+    input_mint:               str        = bot_service.SOL_MINT
+    output_mint:              str        = bot_service.USDC_MINT
+    input_amount_sol:         float      = 0.05
+
+    # Cross-DEX / LST
+    target_mints:             list[str]  = []
+    max_targets_per_cycle:    int        = 10
+    min_spread_pct:           float      = 0.5
+    max_spread_pct:           float      = 30.0
+
+    # Execution
+    slippage_bps:             int        = 50
+    dynamic_slippage_max_bps: int        = 500
+    priority_fee_level:       str        = "medium"
+    min_profit_lamports:      int        = 1_000
+    max_price_impact_pct:     float      = 1.0
+    min_pool_depth_sol:       float      = 5.0
+    min_sol_reserve_lamports: int        = 50_000
+    max_consecutive_errors:   int        = 10
+    tp_lamports:              int        = 0
+    sl_lamports:              int        = 0
+    use_jito:                 bool       = False
+    interval_ms:              int        = 4_000
+
+
+class UpdateTargetsRequest(BaseModel):
+    mints: list[str]
 
 
 # ── Paper trade schemas ─────────────────────────────────────────────────────
@@ -157,6 +175,23 @@ async def stop_bot() -> dict:
 async def reset_bot() -> dict:
     """Stop the bot and clear all round-trip history."""
     return await bot_service.reset_bot()
+
+
+@router.get("/logs")
+async def get_bot_logs(limit: int = 200) -> dict:
+    """Return the most recent diagnostic log entries from the bot (newest first)."""
+    if limit > 500:
+        raise HTTPException(status_code=400, detail="limit max 500")
+    return {"logs": get_logs(limit)}
+
+
+@router.patch("/targets")
+async def update_targets(req: UpdateTargetsRequest) -> dict:
+    """
+    Live-update the target mint list while the bot is running.
+    The pump.fun feed calls this to push the top-volume tokens each scan cycle.
+    """
+    return bot_service.update_targets(req.mints)
 
 
 # ── Paper trade persistence endpoints ──────────────────────────────────────

@@ -17,6 +17,12 @@ from typing import Optional
 
 import httpx
 
+# Shared client — reuses connections to the Solana RPC endpoint
+_RPC_CLIENT = httpx.AsyncClient(
+    timeout=httpx.Timeout(connect=2.0, read=8.0, write=4.0, pool=1.0),
+    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+)
+
 
 # ── Endpoint ──────────────────────────────────────────────────────────────
 
@@ -40,16 +46,23 @@ def get_rpc_url() -> str:
 async def _rpc(method: str, params: list) -> Optional[dict]:
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(get_rpc_url(), json=payload)
-            if resp.is_success:
-                return resp.json()
+        resp = await _RPC_CLIENT.post(get_rpc_url(), json=payload)
+        if resp.is_success:
+            return resp.json()
     except Exception:
         pass
     return None
 
 
 # ── Public helpers ─────────────────────────────────────────────────────────
+
+async def get_latest_blockhash() -> Optional[str]:
+    """Return the latest blockhash string, or None on RPC error."""
+    result = await _rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+    if result and "result" in result:
+        return result["result"]["value"]["blockhash"]
+    return None
+
 
 async def get_balance(pubkey: str) -> Optional[int]:
     """Return lamport balance for an address, or None on RPC error."""
@@ -59,31 +72,67 @@ async def get_balance(pubkey: str) -> Optional[int]:
     return None
 
 
-async def send_transaction(signed_tx_bytes: bytes) -> Optional[str]:
+async def send_transaction(signed_tx_bytes: bytes) -> tuple[Optional[str], Optional[str]]:
     """
     Submit a fully-signed transaction.
-    Returns the transaction signature string on success, None on failure.
+    Returns (signature, None) on success, (None, error_detail) on failure.
+
+    The error_detail string is human-readable and suitable for _log() in bot_service.py
+    so the failure reason appears in the frontend diagnostic panel.
+
+    skipPreflight=True is intentional for MEV trading:
+      - Preflight simulation uses stale pool state and rejects valid txs
+        when price has moved between quote time and submit time
+      - Pre-checks (profitability gate, balance guard) already validate
+        the trade before we get here
+      - Eliminates an extra RPC round-trip, reducing latency by ~100ms
     """
     b64 = base64.b64encode(signed_tx_bytes).decode()
     result = await _rpc("sendTransaction", [
         b64,
         {
-            "encoding":             "base64",
-            "skipPreflight":        False,
-            "preflightCommitment":  "processed",
-            "maxRetries":           3,
+            "encoding":      "base64",
+            "skipPreflight": True,
+            "maxRetries":    3,
         },
     ])
-    if result and "result" in result and "error" not in result:
-        return result["result"]
-    return None
+    if result is None:
+        return None, "RPC call returned no response (network error or timeout)"
+
+    if "result" in result and "error" not in result:
+        return result["result"], None
+
+    if "error" in result:
+        err   = result["error"]
+        code  = err.get("code", "?")
+        msg   = err.get("message", "unknown")
+        data  = err.get("data") or {}
+        logs  = data.get("logs", [])
+        detail = f"RPC error {code}: {msg}"
+        if logs:
+            # Show first 3 program log lines — usually enough to see the failure reason
+            detail += " | logs: " + " | ".join(logs[:3])
+        print(f"[bot_rpc] sendTransaction {detail}")
+        return None, detail
+
+    return None, f"unexpected RPC response: {result}"
 
 
-async def confirm_signature(signature: str, timeout_secs: float = 30.0) -> bool:
+async def confirm_signature(
+    signature: str,
+    timeout_secs: float = 30.0,
+) -> tuple[bool, bool]:
     """
     Poll until the signature is confirmed/finalized or the timeout elapses.
-    Returns True if the transaction succeeded, False on timeout or error.
+
+    Returns (success, timed_out):
+      (True,  False)  — transaction confirmed and succeeded
+      (False, False)  — transaction confirmed but FAILED on-chain (slippage, etc.)
+                        Tokens are NOT held — safe to continue trading
+      (False, True)   — timeout: transaction state unknown, tokens MAY be held
+                        Bot should stop for manual inspection
     """
+    import asyncio
     deadline = time.monotonic() + timeout_secs
     while time.monotonic() < deadline:
         result = await _rpc("getSignatureStatuses", [
@@ -94,7 +143,10 @@ async def confirm_signature(signature: str, timeout_secs: float = 30.0) -> bool:
             statuses = result.get("result", {}).get("value", [None])
             st = statuses[0] if statuses else None
             if st and st.get("confirmationStatus") in ("confirmed", "finalized"):
-                return not bool(st.get("err"))
-        import asyncio
+                on_chain_err = st.get("err")
+                if on_chain_err:
+                    print(f"[bot_rpc] tx {signature[:16]}… confirmed but FAILED: {on_chain_err}")
+                    return False, False   # failed on-chain — no tokens held
+                return True, False        # success
         await asyncio.sleep(1.5)
-    return False
+    return False, True  # timed out — state unknown

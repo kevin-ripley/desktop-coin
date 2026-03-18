@@ -28,48 +28,70 @@ export interface BotRoundTrip {
   forward_tx_sig?:      string;
   reverse_tx_sig?:      string;
   skip_reason?:         string;
+  // Cross-DEX fields (present when strategy != 'roundtrip')
+  token_mint?:          string;
+  cheaper_dex?:         'raydium' | 'orca';
+  spread_pct?:          number;
 }
 
 export interface BotRoundTripCheck {
-  forward_in_lamports:   number;
-  reverse_out_lamports:  number;
-  fee_estimate_lamports: number;
-  net_profit_lamports:   number;
-  is_profitable:         boolean;
-  forward_price_impact:  string;
+  // Roundtrip fields
+  forward_in_lamports?:   number;
+  reverse_out_lamports?:  number;
+  fee_estimate_lamports?: number;
+  net_profit_lamports?:   number;
+  is_profitable:          boolean;
+  forward_price_impact?:  string;
+  // Cross-DEX fields
+  token_mint?:            string;
+  raydium_out?:           number;
+  orca_out?:              number;
+  spread_pct?:            number;
+  net_profit_pct?:        number;
 }
 
 export interface BotStatus {
-  phase:                  string;
-  is_simulation:          boolean;
-  is_running:             boolean;
-  round_trips:            BotRoundTrip[];
-  current_round_trip_id:  number | null;
-  last_checked_at:        number | null;
-  last_round_trip_check:  BotRoundTripCheck | null;
-  consecutive_errors:     number;
-  skipped_count:          number;
-  sol_balance_lamports:   number | null;
-  total_profit_lamports:  number;
-  cycle_count:            number;
-  error:                  string | null;
-  stopped_reason:         string | null;
-  public_key:             string;
-  config:                 Record<string, unknown> | null;
+  phase:                          string;
+  is_simulation:                  boolean;
+  is_running:                     boolean;
+  round_trips:                    BotRoundTrip[];
+  current_round_trip_id:          number | null;
+  last_checked_at:                number | null;
+  last_round_trip_check:          BotRoundTripCheck | null;
+  consecutive_errors:             number;
+  skipped_count:                  number;
+  sol_balance_lamports:           number | null;
+  starting_sol_balance_lamports:  number | null;
+  total_profit_lamports:          number;
+  cycle_count:                    number;
+  error:                          string | null;
+  stopped_reason:                 string | null;
+  public_key:                     string;
+  config:                         Record<string, unknown> | null;
+  // Profit sweep (populated after stop)
+  swept_lamports:                 number;
+  sweep_tx_sig:                   string | null;
+  cumulative_wallet:              string;
 }
 
 // ── Config converter (camelCase frontend → snake_case backend) ─────────────
 
 function configToRequest(cfg: BotConfig): Record<string, unknown> {
   return {
+    strategy:                 cfg.strategy,
     input_mint:               cfg.inputMint,
     output_mint:              cfg.outputMint,
     input_amount_sol:         cfg.inputAmountSol,
+    target_mints:             cfg.targetMints,
+    max_targets_per_cycle:    cfg.maxTargetsPerCycle,
+    min_spread_pct:           cfg.minSpreadPct,
+    max_spread_pct:           cfg.maxSpreadPct,
     slippage_bps:             cfg.slippageBps,
     dynamic_slippage_max_bps: cfg.dynamicSlippageMaxBps,
     priority_fee_level:       cfg.priorityFeeLevel,
     min_profit_lamports:      cfg.minProfitLamports,
     max_price_impact_pct:     cfg.maxPriceImpactPct,
+    min_pool_depth_sol:       cfg.minPoolDepthSol,
     min_sol_reserve_lamports: cfg.minSolReserveLamports,
     max_consecutive_errors:   cfg.maxConsecutiveErrors,
     tp_lamports:              cfg.tpLamports,
@@ -121,14 +143,23 @@ export async function startBot(config: BotConfig): Promise<{ ok: boolean; error?
   }
 }
 
-export async function stopBot(): Promise<void> {
+export interface SweepResult {
+  swept_lamports:   number;
+  sweep_tx_sig:     string | null;
+  cumulative_wallet: string;
+}
+
+export async function stopBot(): Promise<SweepResult> {
+  const empty: SweepResult = { swept_lamports: 0, sweep_tx_sig: null, cumulative_wallet: '' };
   try {
-    await fetch(`${BACKEND}/api/bot/stop`, {
+    const res = await fetch(`${BACKEND}/api/bot/stop`, {
       method: 'POST',
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(10_000),  // sweep can take a few seconds
     });
+    if (!res.ok) return empty;
+    return (await res.json()) as SweepResult;
   } catch {
-    // ignore — backend may already be stopped
+    return empty;
   }
 }
 
@@ -140,5 +171,44 @@ export async function resetBot(): Promise<void> {
     });
   } catch {
     // ignore
+  }
+}
+
+// ── Diagnostic logs ────────────────────────────────────────────────────────
+
+export interface BotLogEntry {
+  ts:    number;
+  level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
+  msg:   string;
+  data:  Record<string, unknown> | null;
+}
+
+export async function getBotLogs(limit = 200): Promise<BotLogEntry[]> {
+  try {
+    const res = await fetch(`${BACKEND}/api/bot/logs?limit=${limit}`, {
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!res.ok) return [];
+    const json = await res.json() as { logs: BotLogEntry[] };
+    return json.logs;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Live-update the target mint list while the bot is running.
+ * Called by JupiterBotPage to push top-volume pump.fun tokens every scan cycle.
+ */
+export async function updateBotTargets(mints: string[]): Promise<void> {
+  try {
+    await fetch(`${BACKEND}/api/bot/targets`, {
+      method:  'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ mints }),
+      signal:  AbortSignal.timeout(3_000),
+    });
+  } catch {
+    // ignore — non-critical, targets will be pushed again next cycle
   }
 }

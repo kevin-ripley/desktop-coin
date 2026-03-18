@@ -33,6 +33,10 @@ import {
   getJupiterQuote,
   getSwapTransaction,
   checkRoundTrip,
+  detectCrossDexSpread,
+  getQuoteForDex,
+  RAYDIUM_DEXES,
+  ORCA_DEXES,
   base64ToUint8Array,
   uint8ArrayToBase64,
   uiToRaw,
@@ -42,6 +46,7 @@ import {
   type RoundTrip,
   type RoundTripCheck,
 } from '../services/jupiterBotService';
+import { LST_MINTS } from '../services/lstArbitrageService';
 import {
   getRandomTipAccount,
   calcTipLamports,
@@ -241,10 +246,176 @@ export function useJupiterBot(config: BotConfig, wallet: WalletContextState) {
     return { bundleId: jitoResult.bundleId };
   }, [wallet, config]);
 
+  // ── Cross-DEX cycle (crossdex / lst strategies) ─────────────────────────
+
+  /**
+   * Scan target mints for Raydium↔Orca spreads. For each profitable spread,
+   * execute buy on the cheaper DEX then sell on the expensive DEX via Phantom.
+   */
+  const runCrossDexCycle = useCallback(async (cycleIdx: number): Promise<void> => {
+    if (!runningRef.current) return;
+
+    // For LST strategy, always use the hardcoded LST mints list
+    const mints = config.strategy === 'lst'
+      ? LST_MINTS.slice(0, config.maxTargetsPerCycle)
+      : config.targetMints.slice(0, config.maxTargetsPerCycle);
+
+    if (mints.length === 0) {
+      setState(s => ({ ...s, phase: 'idle', skippedCount: s.skippedCount + 1, cycleCount: s.cycleCount + 1 }));
+      return;
+    }
+
+    const amountRaw = uiToRaw(config.inputAmountSol, SOL_MINT);
+
+    for (const tokenMint of mints) {
+      if (!runningRef.current) return;
+
+      setState(s => ({ ...s, phase: 'checking', lastCheckedAt: Date.now() }));
+
+      const spread = await detectCrossDexSpread(
+        tokenMint, amountRaw, config.slippageBps, config.minSpreadPct,
+      );
+
+      setState(s => ({ ...s, cycleCount: s.cycleCount + 1 }));
+
+      if (!spread || !spread.isProfitable) {
+        setState(s => ({ ...s, phase: 'idle', skippedCount: s.skippedCount + 1 }));
+        continue;
+      }
+
+      // Get actual sell quote (token → SOL on the expensive DEX)
+      const sellDexes = spread.expensiveDex === 'raydium' ? RAYDIUM_DEXES : ORCA_DEXES;
+      const sellAmount = Math.max(spread.raydiumOutAmount, spread.orcaOutAmount);
+      const sellQuote  = await getQuoteForDex(
+        tokenMint, SOL_MINT, sellAmount, config.slippageBps, sellDexes,
+      );
+
+      if (!runningRef.current) return;
+      if (!sellQuote) { setState(s => ({ ...s, skippedCount: s.skippedCount + 1 })); continue; }
+
+      const buyDexes  = spread.cheaperDex === 'raydium' ? RAYDIUM_DEXES : ORCA_DEXES;
+      const buyQuote  = await getQuoteForDex(
+        SOL_MINT, tokenMint, amountRaw, config.slippageBps, buyDexes,
+      );
+
+      if (!runningRef.current) return;
+      if (!buyQuote) { setState(s => ({ ...s, skippedCount: s.skippedCount + 1 })); continue; }
+
+      const netProfit = parseInt(sellQuote.outAmount, 10) - amountRaw;
+      if (netProfit < config.minProfitLamports) {
+        setState(s => ({ ...s, skippedCount: s.skippedCount + 1 }));
+        continue;
+      }
+
+      const roundTrip: RoundTrip = {
+        id:               roundTripIdCounter++,
+        startMs:          Date.now(),
+        inputSolLamports: amountRaw,
+        simulated:        !IS_LIVE,
+        status:           'executing',
+      };
+      setState(s => ({ ...s, currentRoundTrip: roundTrip, consecutiveErrors: 0, error: null }));
+
+      // Simulation path
+      if (!IS_LIVE) {
+        const completed: RoundTrip = {
+          ...roundTrip,
+          endMs:             Date.now(),
+          outputSolLamports: parseInt(sellQuote.outAmount, 10),
+          profitLamports:    netProfit,
+          simulated:         true,
+          status:            'complete',
+        };
+        setState(s => ({
+          ...s,
+          phase:               'idle',
+          currentRoundTrip:    null,
+          roundTrips:          [completed, ...s.roundTrips].slice(0, 100),
+          totalProfitLamports: s.totalProfitLamports + netProfit,
+        }));
+        checkAutoStop(netProfit);
+        continue;
+      }
+
+      // Live path: execute buy leg
+      setState(s => ({ ...s, phase: 'fwd_executing' }));
+      const buySig = await executeSwap(buyQuote);
+      if (!runningRef.current) return;
+
+      if (!buySig) {
+        setState(s => ({
+          ...s,
+          phase: 'idle', currentRoundTrip: null,
+          roundTrips: [{ ...roundTrip, endMs: Date.now(), status: 'failed' as const }, ...s.roundTrips].slice(0, 100),
+          consecutiveErrors: s.consecutiveErrors + 1,
+          error: 'Buy leg failed',
+        }));
+        continue;
+      }
+
+      setState(s => ({ ...s, phase: 'fwd_confirming' }));
+      const buyConfirmed = await confirmSignature(botConnection.current, buySig);
+      if (!runningRef.current) return;
+
+      if (!buyConfirmed) {
+        autoStop('Buy leg unconfirmed — token may be held in wallet');
+        return;
+      }
+
+      // Execute sell leg
+      setState(s => ({ ...s, phase: 'rev_executing' }));
+      const revSig = await executeSwap(sellQuote);
+      if (!runningRef.current) return;
+
+      if (!revSig) {
+        autoStop('Sell leg failed — token held in wallet, manual action required');
+        return;
+      }
+
+      setState(s => ({ ...s, phase: 'rev_confirming' }));
+      await confirmSignature(botConnection.current, revSig);
+      if (!runningRef.current) return;
+
+      const balAfter    = await fetchBalance();
+      const solBalance  = balanceCacheRef.current.lamports;
+      const actualProfit = balAfter !== null ? balAfter - solBalance : netProfit;
+      if (balAfter !== null) {
+        balanceCacheRef.current = { lamports: balAfter, cycleIdx };
+        setState(s => ({ ...s, solBalanceLamports: balAfter }));
+      }
+
+      const completed: RoundTrip = {
+        ...roundTrip,
+        endMs:             Date.now(),
+        outputSolLamports: balAfter ?? undefined,
+        profitLamports:    actualProfit,
+        forwardTxSig:      buySig,
+        reverseTxSig:      revSig,
+        simulated:         false,
+        status:            'complete',
+      };
+      setState(s => ({
+        ...s,
+        phase: 'idle', currentRoundTrip: null,
+        roundTrips:          [completed, ...s.roundTrips].slice(0, 100),
+        totalProfitLamports: s.totalProfitLamports + actualProfit,
+        consecutiveErrors: 0, error: null,
+      }));
+      checkAutoStop(actualProfit);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config, wallet, fetchBalance, executeSwap, autoStop]);
+
   // ── Main cycle tick ─────────────────────────────────────────────────────
 
   const runCycle = useCallback(async (cycleIdx: number): Promise<void> => {
     if (!runningRef.current) return;
+
+    // Delegate cross-DEX and LST cycles
+    if (config.strategy === 'crossdex' || config.strategy === 'lst') {
+      await runCrossDexCycle(cycleIdx);
+      return;
+    }
 
     // Refresh SOL balance every 5 cycles
     if (cycleIdx % 5 === 0) {
@@ -524,7 +695,7 @@ export function useJupiterBot(config: BotConfig, wallet: WalletContextState) {
 
     checkAutoStop(actualProfit);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, wallet, fetchBalance, executeSwap, executeJitoBundle, autoStop]);
+  }, [config, wallet, fetchBalance, executeSwap, executeJitoBundle, autoStop, runCrossDexCycle]);
 
   // ── TP/SL auto-stop check ───────────────────────────────────────────────
 

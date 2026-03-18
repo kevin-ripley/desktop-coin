@@ -26,6 +26,24 @@ export const TOKEN_LABELS: Record<string, string> = {
   [USDT_MINT]: 'USDT',
 };
 
+// ── DEX groupings for cross-DEX spread detection ──────────────────────────
+
+/** Raydium DEX variants to isolate in cross-DEX spread checks. */
+export const RAYDIUM_DEXES = ['Raydium', 'Raydium CLMM', 'Raydium CP'] as const;
+
+/** Orca DEX variants to isolate in cross-DEX spread checks. */
+export const ORCA_DEXES    = ['Orca', 'Orca V2'] as const;
+
+// ── Strategy ──────────────────────────────────────────────────────────────
+
+/**
+ * Bot execution strategy:
+ *  - roundtrip: SOL → token → SOL on Jupiter best route (original)
+ *  - crossdex:  detect price spread between Raydium and Orca for pump.fun tokens
+ *  - lst:       cross-DEX spread on LST mints (jitoSOL, mSOL, bSOL)
+ */
+export type BotStrategy = 'roundtrip' | 'crossdex' | 'lst';
+
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const USDC_DECIMALS     = 1_000_000;
 
@@ -43,10 +61,19 @@ export type PriorityFeeLevel = keyof typeof PRIORITY_FEE_LEVELS;
 // ── Config ────────────────────────────────────────────────────────────────
 
 export interface BotConfig {
-  // Trading pair
+  // Strategy
+  strategy:               BotStrategy;  // 'roundtrip' | 'crossdex' | 'lst'
+
+  // Trading pair (used by roundtrip; crossdex/lst use targetMints)
   inputMint:              string;
   outputMint:             string;
-  inputAmountSol:         number;   // SOL per round trip (e.g. 0.01)
+  inputAmountSol:         number;   // SOL per round trip (e.g. 0.05)
+
+  // Cross-DEX / LST settings
+  targetMints:            string[]; // token mints to scan (crossdex/lst)
+  maxTargetsPerCycle:     number;   // scan up to N mints per cycle (default 10)
+  minSpreadPct:           number;   // minimum Raydium↔Orca spread % to execute (default 0.5)
+  maxSpreadPct:           number;   // reject spreads above this — fake/migrating pool (default 30)
 
   // Execution controls
   slippageBps:            number;   // fallback static slippage (bps)
@@ -58,6 +85,7 @@ export interface BotConfig {
 
   // Safety guards
   maxPriceImpactPct:      number;   // skip if price impact exceeds this %
+  minPoolDepthSol:        number;   // both pools must have ≥ this estimated SOL depth
   minSolReserveLamports:  number;   // keep at least this much SOL for fees
   maxConsecutiveErrors:   number;   // auto-stop after N consecutive errors
 
@@ -72,20 +100,26 @@ export interface BotConfig {
 }
 
 export const DEFAULT_CONFIG: BotConfig = {
+  strategy:               'crossdex',
   inputMint:              SOL_MINT,
   outputMint:             USDC_MINT,
-  inputAmountSol:         0.01,
+  inputAmountSol:         0.05,
+  targetMints:            [],
+  maxTargetsPerCycle:     10,
+  minSpreadPct:           0.5,
+  maxSpreadPct:           30.0,
   slippageBps:            50,
-  dynamicSlippageMaxBps:  300,
+  dynamicSlippageMaxBps:  500,
   priorityFeeLevel:       'medium',
-  minProfitLamports:      1_000,    // 0.000001 SOL minimum — mostly to filter dust
+  minProfitLamports:      1_000,
   maxPriceImpactPct:      1.0,
-  minSolReserveLamports:  50_000,   // 0.00005 SOL — keep fee buffer
+  minPoolDepthSol:        5.0,
+  minSolReserveLamports:  50_000,
   maxConsecutiveErrors:   10,
   tpLamports:             0,
   slLamports:             0,
   useJito:                false,
-  intervalMs:             10_000,
+  intervalMs:             4_000,
 };
 
 // ── API types ─────────────────────────────────────────────────────────────
@@ -135,6 +169,20 @@ export interface RoundTrip {
   simulated:           boolean;
   status:              'executing' | 'complete' | 'failed' | 'skipped';
   skipReason?:         string;
+}
+
+// ── Cross-DEX spread types ────────────────────────────────────────────────
+
+/** Result of a cross-DEX spread check for a single token mint. */
+export interface CrossDexSpread {
+  tokenMint:          string;
+  raydiumOutAmount:   number;   // raw token units out from Raydium (SOL → token)
+  orcaOutAmount:      number;   // raw token units out from Orca    (SOL → token)
+  spreadPct:          number;   // (max - min) / min × 100
+  cheaperDex:         'raydium' | 'orca';  // buy here (more tokens per SOL)
+  expensiveDex:       'raydium' | 'orca';  // sell here (fewer tokens per SOL → higher price)
+  estimatedProfitPct: number;   // spreadPct minus estimated fee drag (~0.4%)
+  isProfitable:       boolean;  // estimatedProfitPct > minSpreadPct
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -277,6 +325,111 @@ export async function checkRoundTrip(
     feeEstimateLamports,
     netProfitLamports,
     isProfitable:        netProfitLamports > 0,
+  };
+}
+
+// ── Cross-DEX spread detection ────────────────────────────────────────────
+
+/**
+ * Quote a swap via Jupiter but restricted to a specific set of DEXes.
+ * Uses `excludeDexes` (all known DEXes minus the target set) + `onlyDirectRoutes`
+ * to ensure the price comes from a single source with no multi-hop blending.
+ *
+ * Returns null if the DEX has no pool for this pair or the quote fails.
+ */
+export async function getQuoteForDex(
+  inputMint:    string,
+  outputMint:   string,
+  amountRaw:    number,
+  slippageBps:  number,
+  dexes:        readonly string[],
+): Promise<JupiterQuote | null> {
+  // All known DEX labels in Jupiter — we exclude everything NOT in `dexes`
+  const ALL_KNOWN_DEXES = [
+    'Raydium', 'Raydium CLMM', 'Raydium CP',
+    'Orca', 'Orca V2',
+    'Meteora', 'Meteora DLMM',
+    'Phoenix', 'Openbook',
+    'Lifinity V2', 'Saros',
+    'Saber', 'Mercurial',
+    'Whirlpool',
+  ];
+  const excludeDexes = ALL_KNOWN_DEXES.filter(d => !dexes.includes(d));
+
+  const params = new URLSearchParams({
+    inputMint,
+    outputMint,
+    amount:           amountRaw.toString(),
+    slippageBps:      slippageBps.toString(),
+    onlyDirectRoutes: 'true',
+    excludeDexes:     excludeDexes.join(','),
+  });
+
+  for (const ep of getEndpoints()) {
+    try {
+      const res = await fetch(`${ep}/quote?${params}`, {
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data?.error) continue;
+      return data as JupiterQuote;
+    } catch {
+      // try next endpoint
+    }
+  }
+  return null;
+}
+
+/**
+ * Check if there is an exploitable price spread between Raydium and Orca
+ * for the given token mint.
+ *
+ * Both DEXes are queried in parallel (SOL → token direction only — we need
+ * to know which DEX gives more tokens per SOL, i.e. where to buy cheaply).
+ * The reverse leg (token → SOL on the expensive DEX) is NOT quoted here to
+ * keep latency low; the backend bot_service executes the actual reversal.
+ *
+ * Fee drag estimate: ~0.25% per swap × 2 hops + priority fees ≈ 0.4% total.
+ */
+export async function detectCrossDexSpread(
+  tokenMint:   string,
+  amountRaw:   number,   // SOL lamports to spend
+  slippageBps: number,
+  minSpreadPct: number,
+): Promise<CrossDexSpread | null> {
+  const [raydiumQuote, orcaQuote] = await Promise.all([
+    getQuoteForDex(SOL_MINT, tokenMint, amountRaw, slippageBps, RAYDIUM_DEXES),
+    getQuoteForDex(SOL_MINT, tokenMint, amountRaw, slippageBps, ORCA_DEXES),
+  ]);
+
+  if (!raydiumQuote || !orcaQuote) return null;
+
+  const raydiumOut = parseInt(raydiumQuote.outAmount, 10);
+  const orcaOut    = parseInt(orcaQuote.outAmount, 10);
+
+  if (raydiumOut === 0 || orcaOut === 0) return null;
+
+  const maxOut     = Math.max(raydiumOut, orcaOut);
+  const minOut     = Math.min(raydiumOut, orcaOut);
+  const spreadPct  = ((maxOut - minOut) / minOut) * 100;
+
+  // Estimated fee drag: 0.25% per leg × 2 + 0.1% priority fee buffer
+  const FEE_DRAG_PCT      = 0.6;
+  const estimatedProfitPct = spreadPct - FEE_DRAG_PCT;
+
+  const cheaperDex    = raydiumOut >= orcaOut ? 'raydium' : 'orca';
+  const expensiveDex  = cheaperDex === 'raydium' ? 'orca' : 'raydium';
+
+  return {
+    tokenMint,
+    raydiumOutAmount:    raydiumOut,
+    orcaOutAmount:       orcaOut,
+    spreadPct,
+    cheaperDex,
+    expensiveDex,
+    estimatedProfitPct,
+    isProfitable:        estimatedProfitPct > minSpreadPct,
   };
 }
 

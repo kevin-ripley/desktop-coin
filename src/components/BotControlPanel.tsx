@@ -1,21 +1,20 @@
 /**
  * BotControlPanel.tsx
  * -------------------
- * UI panel for the autonomous paper-trading bot (Stage 1 + 2).
+ * UI panel for the autonomous bot (Stage 1 + 2 paper / Stage 3 live).
  *
  * Shows:
  *   • Bot ON/OFF toggle (play/pause)
- *   • "Paper Trading" badge (never shows "LIVE" until Stage 3 is wired)
- *   • Watch list count + active open positions
+ *   • Mode badge: "LIVE" (amber) when isLive=true, else "Paper" (blue)
+ *   • Pending trade awaiting confirmation banner (LIVE mode only)
+ *   • Watch list count + active open positions (live positions styled differently)
  *   • Session P&L summary (paper SOL, win rate, trade count)
  *   • Live event log (newest on top)
- *   • Emergency stop button (stops bot + closes all open paper positions)
- *
- * ⚠️  This panel NEVER executes real transactions.
- *     Real SOL requires VITE_TRADING_MODE=LIVE (not set by default).
+ *   • Emergency stop button (stops bot + closes all open positions)
  */
 
 import React, { useState } from 'react';
+import { ShieldAlert } from 'lucide-react';
 import type { UseBotEngineResult, BotLogEntry } from '../hooks/useBotEngine';
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -43,6 +42,7 @@ const LOG_LEVEL_STYLE: Record<BotLogEntry['level'], string> = {
   entry: 'text-emerald-300 font-semibold',
   exit:  'text-amber-300',
   warn:  'text-red-400',
+  live:  'text-amber-200 font-semibold',
 };
 
 const LOG_LEVEL_PREFIX: Record<BotLogEntry['level'], string> = {
@@ -52,6 +52,7 @@ const LOG_LEVEL_PREFIX: Record<BotLogEntry['level'], string> = {
   entry: '▶',
   exit:  '◀',
   warn:  '⚠',
+  live:  '🔴',
 };
 
 // ── Component ──────────────────────────────────────────────────────────────
@@ -62,19 +63,23 @@ interface BotControlPanelProps {
 
 export const BotControlPanel: React.FC<BotControlPanelProps> = ({ engine }) => {
   const {
-    isRunning, toggle, emergencyStop,
-    watchList, botLog, paperStats, openPositions,
+    isRunning, isLive, toggle, emergencyStop,
+    watchList, botLog, paperStats, openPositions, pendingTrade,
   } = engine;
 
   const [showLog, setShowLog] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
 
   const pnlPositive = paperStats.totalPnlSol >= 0;
+  const livePositions   = openPositions.filter(p => p.isLive);
+  const paperPositions  = openPositions.filter(p => !p.isLive);
 
   return (
     <div className={`rounded-2xl border p-4 space-y-3 transition-colors ${
       isRunning
-        ? 'bg-emerald-950/40 border-emerald-800/50'
+        ? isLive
+          ? 'bg-amber-950/30 border-amber-800/50'
+          : 'bg-emerald-950/40 border-emerald-800/50'
         : 'bg-zinc-900 border-zinc-800'
     }`}>
 
@@ -82,11 +87,17 @@ export const BotControlPanel: React.FC<BotControlPanelProps> = ({ engine }) => {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold text-white">Auto Bot</span>
-          <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-widest bg-blue-900/50 text-blue-300 border border-blue-800">
-            Paper
-          </span>
+          {isLive ? (
+            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-widest bg-amber-900/60 text-amber-300 border border-amber-700">
+              LIVE
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-widest bg-blue-900/50 text-blue-300 border border-blue-800">
+              Paper
+            </span>
+          )}
           {isRunning && (
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span className={`w-2 h-2 rounded-full animate-pulse ${isLive ? 'bg-amber-400' : 'bg-emerald-400'}`} />
           )}
         </div>
 
@@ -160,11 +171,44 @@ export const BotControlPanel: React.FC<BotControlPanelProps> = ({ engine }) => {
         </div>
       )}
 
-      {/* Open positions mini-list */}
-      {openPositions.length > 0 && (
+      {/* Pending live trade awaiting confirmation */}
+      {pendingTrade && (
+        <div className="flex items-start gap-2 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2.5">
+          <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="text-[10px] font-bold text-amber-300 uppercase tracking-wider">Awaiting confirmation</div>
+            <div className="text-[10px] text-amber-400/70 truncate">
+              {pendingTrade.coinSymbol} — {pendingTrade.solAmount} SOL
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live open positions */}
+      {livePositions.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[9px] uppercase tracking-widest text-amber-600">Live positions ({livePositions.length})</div>
+          {livePositions.slice(0, 4).map(pos => {
+            const elapsed = Math.floor((Date.now() - pos.entryTimestamp) / 60_000);
+            return (
+              <div key={pos.id} className="flex items-center justify-between text-[11px] bg-amber-950/40 border border-amber-800/30 rounded-lg px-2 py-1.5">
+                <span className="text-amber-200 font-mono font-semibold">{pos.coinSymbol}</span>
+                <span className="text-zinc-500">{elapsed}m ago</span>
+                <span className="text-amber-300 font-mono">{pos.paperSolAmount.toFixed(2)} SOL</span>
+              </div>
+            );
+          })}
+          {livePositions.length > 4 && (
+            <div className="text-[10px] text-zinc-600 text-center">+{livePositions.length - 4} more</div>
+          )}
+        </div>
+      )}
+
+      {/* Paper open positions */}
+      {paperPositions.length > 0 && (
         <div className="space-y-1">
           <div className="text-[9px] uppercase tracking-widest text-zinc-600">Open paper positions</div>
-          {openPositions.slice(0, 4).map(pos => {
+          {paperPositions.slice(0, 4).map(pos => {
             const elapsed = Math.floor((Date.now() - pos.entryTimestamp) / 60_000);
             return (
               <div key={pos.id} className="flex items-center justify-between text-[11px] bg-zinc-950 rounded-lg px-2 py-1.5">
@@ -174,8 +218,8 @@ export const BotControlPanel: React.FC<BotControlPanelProps> = ({ engine }) => {
               </div>
             );
           })}
-          {openPositions.length > 4 && (
-            <div className="text-[10px] text-zinc-600 text-center">+{openPositions.length - 4} more</div>
+          {paperPositions.length > 4 && (
+            <div className="text-[10px] text-zinc-600 text-center">+{paperPositions.length - 4} more</div>
           )}
         </div>
       )}
@@ -238,7 +282,9 @@ export const BotControlPanel: React.FC<BotControlPanelProps> = ({ engine }) => {
 
       {/* Disclaimer */}
       <div className="text-[9px] text-zinc-700 leading-relaxed">
-        Paper mode only — no real SOL is moved. Set VITE_TRADING_MODE=LIVE only after reviewing paper trade results.
+        {isLive
+          ? '⚠ LIVE mode — real SOL is at risk. Each trade requires manual confirmation.'
+          : 'Paper mode — no real SOL is moved. Set VITE_TRADING_MODE=LIVE only after reviewing paper results.'}
       </div>
     </div>
   );

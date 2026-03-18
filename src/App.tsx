@@ -26,6 +26,7 @@ import {
 import { useWallet } from '@solana/wallet-adapter-react';
 import '@solana/wallet-adapter-react-ui/styles.css';
 import { TradeImportModal } from './components/TradeImportModal';
+import { TradeConfirmModal } from './components/TradeConfirmModal';
 import { BotControlPanel } from './components/BotControlPanel';
 import { useBotEngine } from './hooks/useBotEngine';
 import { useDexScreenerFeed } from './hooks/useDexScreenerFeed';
@@ -124,7 +125,8 @@ export function App() {
   const [mlTraining, setMlTraining] = useState(false);
   const [importedTrades, setImportedTrades] = useState<ImportedTrade[]>(() => loadImportedTrades());
   const [showImportModal, setShowImportModal] = useState(false);
-  const { connected } = useWallet();
+  const walletContext = useWallet();
+  const { connected } = walletContext;
 
   // Backend health check + feedback sync on mount
   // Runs once after startup — non-blocking, all failures are silently ignored
@@ -167,7 +169,8 @@ export function App() {
   }, [allCoins]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Autonomous paper-trading bot engine — now sees pump.fun + DexScreener coins
-  const botEngine = useBotEngine(allCoins);
+  // Pass wallet for Stage 3 live execution (no-ops in paper mode)
+  const botEngine = useBotEngine(allCoins, walletContext);
 
   // AI engine analysis for the selected coin
   const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError } = useRiskAnalysis(selectedCoin);
@@ -1367,7 +1370,7 @@ export function App() {
 
           {activeTab === 'bot' && (
             <div className="max-w-5xl mx-auto">
-              <JupiterBotPage />
+              <JupiterBotPage coins={coins} />
             </div>
           )}
         </div>
@@ -1417,6 +1420,15 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Stage 3 — live trade confirmation modal */}
+      {botEngine.pendingTrade && (
+        <TradeConfirmModal
+          trade={botEngine.pendingTrade}
+          onConfirm={botEngine.confirmLiveTrade}
+          onCancel={botEngine.cancelLiveTrade}
+        />
       )}
     </div>
   );

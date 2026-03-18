@@ -26,7 +26,7 @@ export interface PaperTrade {
   // Entry
   entryPrice:     number;       // USD price at entry
   entryMcap:      number;       // USD market cap at entry
-  paperSolAmount: number;       // simulated SOL position size
+  paperSolAmount: number;       // SOL position size (simulated or real)
   entryTimestamp: number;       // ms
 
   // Risk levels (from applyTradingMindset)
@@ -45,9 +45,14 @@ export interface PaperTrade {
   closeMcap?:     number;
   closeTimestamp?: number;
 
-  // P&L (computed on close, USD-denominated)
-  pnlSol?:        number;       // simulated SOL gain/loss
+  // P&L (computed on close)
+  pnlSol?:        number;       // SOL gain/loss
   pnlPct?:        number;       // % gain/loss vs entry
+
+  // Stage 3 live-trade fields (absent on paper trades)
+  isLive?:        boolean;      // true = real SOL was moved
+  entryTxSig?:    string;       // Solana tx signature of the buy swap
+  exitTxSig?:     string;       // Solana tx signature of the sell swap
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────

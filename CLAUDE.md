@@ -14,7 +14,7 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 
 ---
 
-## Current State (as of 2026-03-17, last updated 2026-03-17)
+## Current State (as of 2026-03-18, last updated 2026-03-19)
 
 ### Working Features
 
@@ -67,6 +67,18 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 | SOL balance display | ✅ | `src/components/RealBalancePanel.tsx` |
 | Simulation buy / SL / TP | ✅ | `src/App.tsx` → `handleQuickBuy()` |
 | Training dataset (localStorage, 500-entry rolling window) | ✅ | `src/engine/feedback.ts` |
+| Jupiter bot — cross-DEX spread strategy (Raydium↔Orca, pump.fun token feed) | ✅ | `src/services/jupiterBotService.ts`, `backend/services/bot_service.py` |
+| Jupiter bot — LST arbitrage strategy (jitoSOL, mSOL, bSOL, jupSOL, INF) | ✅ | `src/services/lstArbitrageService.ts` |
+| Jupiter bot — strategy selector UI (crossdex / lst / roundtrip) | ✅ | `src/components/JupiterBotPage.tsx` |
+| Jupiter bot — live pump.fun target push (PATCH /api/bot/targets) | ✅ | `src/services/botApiService.ts`, `backend/routers/bot.py` |
+| Jupiter bot — profit sweep to CUMULITIVE_WALLET on stop | ✅ | `backend/services/bot_service.py` → `sweep_profit_to_cumulative()` |
+| Jupiter bot — diagnostic log panel (500-entry rolling, level filter, DEBUG toggle) | ✅ | `backend/services/bot_service.py` → `_log()`, `GET /api/bot/logs`, `src/components/JupiterBotPage.tsx` |
+| Jupiter bot — parallel target scanning (flat ~200ms per cycle regardless of count) | ✅ | `backend/services/bot_service.py` → `_crossdex_scan()` parallel gather |
+| Jupiter bot — accurate fee drag calculation (priority_fee × 2 + 10k base) | ✅ | `backend/services/bot_service.py` → `_compute_fee_drag_pct()` |
+| Jupiter bot — on-chain failure vs timeout distinction in confirmation | ✅ | `backend/services/bot_rpc.py` → `confirm_signature()` returns `(success, timed_out)` |
+| Jupiter bot — exception safety (no unhandled error kills uvicorn worker) | ✅ | `backend/services/bot_service.py` try/except + `return_exceptions=True` |
+| Backend offline banner debounced (2 consecutive failures before showing) | ✅ | `src/components/JupiterBotPage.tsx` `failStreak` counter |
+| Side-panel auto-bot permanently paper-only (IS_LIVE hardcoded false) | ✅ | `src/hooks/useBotEngine.ts` |
 
 ---
 
@@ -295,6 +307,9 @@ src/
                                   Requires VITE_BIRDEYE_API_KEY.
     backendService.ts             FastAPI client: checkBackendHealth(), syncFeedbackToBackend(),
                                   getMLPrediction(), reportAnalysisToBackend(), triggerBackendTrain().
+    botApiService.ts              Jupiter Bot API client. getBotStatus(), startBot(), stopBot(), resetBot(),
+                                  updateBotTargets(), getBotLogs(). SweepResult, BotLogEntry types.
+                                  stopBot() returns SweepResult (swept_lamports, sweep_tx_sig, cumulative_wallet).
     tradeImportService.ts         Axiom CSV parser (flexible column aliases) + Helius wallet scan.
                                   Dual-path wallet parser: events.swap (Jupiter) + nativeTransfers/
                                   tokenTransfers (pump.fun). No type=SWAP filter (pump.fun = UNKNOWN type).
@@ -312,6 +327,10 @@ src/
                                   Only renders when risk < 55 AND confidence >= 30.
     TradeImportModal.tsx          Two-tab import UI: CSV Upload | Wallet Scan.
                                   Preview table with P&L and AI outcome labels before confirming import.
+    JupiterBotPage.tsx            Full-page Jupiter bot control panel. Strategy selector, config editor,
+                                  stats cards, trade history, Diagnostic Log panel.
+                                  Polls /api/bot/status every 2s (failStreak≥2 before offline banner).
+                                  Polls /api/bot/logs every 3s. Sweep result banner on stop.
     HeaderWallet.tsx              Phantom connect/disconnect
     RealBalancePanel.tsx          On-chain SOL balance (read-only)
     TestTransactionButton.tsx     Devnet test transaction
@@ -339,6 +358,23 @@ backend/
                                   CV with 3 folds at 50+ samples.
     predictor.py                  Inference service. Loads saved model, returns rug probability.
   seed_training_data.py           One-time script to bootstrap training data from known coin outcomes.
+  services/
+    bot_service.py                Core Jupiter bot logic. _crossdex_scan() parallel gather.
+                                  _log() rolling 500-entry diagnostic buffer. get_logs().
+                                  _compute_fee_drag_pct() — correct formula: priority_fee × 2 + 10k.
+                                  sweep_profit_to_cumulative() — SOL transfer to CUMULITIVE_WALLET on stop.
+                                  BotConfig defaults: strategy=crossdex, priority=medium, interval=4s,
+                                    min_spread_pct=0.5%, max_targets=10, dynamic_slippage_max=500bps.
+    bot_rpc.py                    Solana RPC helpers. confirm_signature() → (success: bool, timed_out: bool).
+                                  timed_out=True means stop bot (unknown state). timed_out=False means
+                                  on-chain failure (slippage) — safe to continue, no tokens held.
+    bot_jupiter.py                Jupiter v6 REST client. HTTP errors logged with status + body.
+                                  get_quote_for_dex() forces single-DEX pricing via excludeDexes + onlyDirectRoutes.
+    bot_keypair.py                Loads BOT_PRIVATE_KEY from env. get_keypair(), get_public_key_str().
+  routers/
+    bot.py                        GET /api/bot/logs — diagnostic log endpoint (newest-first, limit 500).
+                                  All other bot endpoints: pubkey, status, start, stop, reset, targets,
+                                  trades/sync, trades, stats.
 ```
 
 ---
@@ -369,13 +405,20 @@ backend/
 VITE_SOLANA_CLUSTER=mainnet-beta      # wallet only (devnet or mainnet-beta)
 VITE_RPC_ENDPOINT=                    # optional custom RPC for wallet only
 
-# Trading mode
+# Trading mode (Jupiter Bot page only — side-panel bot is permanently paper)
 VITE_TRADING_MODE=LIVE                # only set when ready for real trades (default: simulation)
 
 # Helius — AI enrichment + wallet scan
 VITE_HELIUS_URL=https://mainnet.helius-rpc.com/
 VITE_HELIUS_BETA_URL=https://beta.helius-rpc.com
 VITE_HELIUS_API_KEY=                  # get free at helius.dev
+
+# Jupiter Bot RPC (backend Python bot)
+VITE_QUICKNODE_API_ACCESS_URL=        # QuickNode endpoint — bot uses this for RPC + Metis Jupiter
+
+# Jupiter Bot keypair + profit sweep
+BOT_PRIVATE_KEY=                      # base58 private key for the bot signing wallet
+CUMULITIVE_WALLET=                    # destination address for profit sweep on stop
 
 # Optional enrichment
 VITE_BIRDEYE_API_KEY=                 # get free at birdeye.so
@@ -414,14 +457,101 @@ uvicorn backend.main:app --reload --port 8000
 
 ---
 
-## What's Next (Phase 3 priorities)
+## Jupiter Bot — Strategy Architecture
 
+### BotStrategy type
+`'roundtrip' | 'crossdex' | 'lst'` — set in `BotConfig.strategy`.
+
+### Cross-DEX Strategy (`crossdex`)
+- Source of targets: pump.fun live feed — top-10 by 5m volume are pushed to backend every poll cycle via `PATCH /api/bot/targets`
+- Detection: `getQuoteForDex()` queries Raydium-only then Orca-only (using `excludeDexes` + `onlyDirectRoutes=true`)
+- All mints scanned in parallel via `asyncio.gather` — flat ~200ms per cycle regardless of target count
+- Execution: buy on the cheaper DEX (more tokens per SOL), sell on the expensive DEX
+- Fee drag = `(priority_fee_lamports × 2 + 10_000) / amount_raw × 100` — uses actual total lamports, NOT µlam/CU
+  - medium priority (50k lam/tx): ~1.1% on 0.01 SOL — use for small positions
+  - high priority (200k lam/tx): ~4.1% on 0.01 SOL — only viable at larger position sizes
+- DEX trading fees (0.25% per leg) are already embedded in Jupiter outAmount — do NOT add to fee_drag
+- Only executes if `spread_pct - fee_drag_pct > minSpreadPct`
+- Default `minSpreadPct`: 0.5%, default `maxTargetsPerCycle`: 10
+
+### LST Arbitrage Strategy (`lst`)
+- Targets: `LST_TARGETS` in `src/services/lstArbitrageService.ts` — jitoSOL, mSOL, bSOL, jupSOL, INF
+- Same cross-DEX mechanism as `crossdex` but using fixed LST mint list
+- LST spreads widen during epoch transitions and large stake/unstake operations
+
+### Round-trip Strategy (`roundtrip`)
+- Original strategy: SOL → token → SOL on Jupiter best route
+- Not competitive for professional HFT pairs (SOL/USDC spread < 0.02%)
+- Still useful as a baseline for comparison
+
+### Key files
+```
+src/services/jupiterBotService.ts    BotConfig (strategy/targetMints/minSpreadPct), DEFAULT_CONFIG defaults
+src/services/lstArbitrageService.ts  LST_TARGETS, LST_MINTS, LST_BY_MINT
+src/services/botApiService.ts        configToRequest(), updateBotTargets(), getBotLogs(), BotLogEntry type
+src/hooks/useJupiterBot.ts           runCrossDexCycle() + strategy branching in runCycle()
+src/components/JupiterBotPage.tsx    Strategy selector UI, Diagnostic Log panel, pump.fun feed integration
+                                     failStreak counter (2 failures before showing offline banner)
+backend/services/bot_jupiter.py      get_quote_for_dex(), RAYDIUM_DEXES, ORCA_DEXES
+                                     HTTP errors and exceptions logged (not silently swallowed)
+backend/services/bot_service.py      _crossdex_scan() parallel gather, _compute_fee_drag_pct(),
+                                     _log() rolling 500-entry buffer, get_logs(), sweep_profit_to_cumulative()
+                                     confirm_signature() returns (success, timed_out) tuple
+backend/services/bot_rpc.py          confirm_signature() → (bool, bool): (success, timed_out)
+                                     Distinguishes on-chain failure (safe, continue) from timeout (stop, inspect)
+backend/routers/bot.py               GET /api/bot/logs, PATCH /api/bot/targets, StartBotRequest
+```
+
+### Confirmation result handling — CRITICAL
+`confirm_signature()` returns `(success: bool, timed_out: bool)`:
+- `(True, False)` — tx confirmed and succeeded → continue
+- `(False, False)` — tx confirmed but FAILED on-chain (slippage exceeded, price moved) → **no tokens held, increment consecutive_errors, continue trading**
+- `(False, True)` — timeout, state unknown → **tokens may be held, stop bot for manual inspection**
+
+Do NOT treat on-chain failure as a stop condition. Only genuine timeouts warrant stopping.
+
+### Diagnostic log system
+`_log(level, msg, data)` in `bot_service.py` maintains a rolling 500-entry buffer.
+Levels: `DEBUG` (scan details) | `INFO` (cycle events) | `WARN` (recoverable issues) | `ERROR` (failures).
+`GET /api/bot/logs?limit=N` serves the buffer newest-first.
+Frontend polls every 3s and displays a filterable panel with level badges and inline data fields.
+All Jupiter HTTP errors (status code + response body) printed to stdout from `bot_jupiter.py`.
+
+### Profit sweep
+`sweep_profit_to_cumulative()` called automatically on `stop_bot()`.
+Reads `CUMULITIVE_WALLET` from `.env.local`. Transfers `current_balance - starting_balance - 0.001 SOL` to that address.
+No-op in simulation mode. Starting balance recorded in `_state.starting_sol_balance_lamports` at `start_bot()`.
+Bot wallet public key available at `GET /api/bot/pubkey` — fund this address before going live.
+
+### Architecture decisions (bot)
+| Decision | Reason |
+|----------|--------|
+| `excludeDexes` + `onlyDirectRoutes` for DEX isolation | Jupiter's default routing blends multiple DEXes, obscuring per-DEX prices. Both params together force a single-source price. |
+| Backend reads `_state.config["target_mints"]` live | Allows `update_targets()` to take effect without restarting the bot. |
+| LST targets ordered by expected spread (jitoSOL first) | jitoSOL and mSOL have deepest pools and most frequent spread events. |
+| Fee drag = `priority_fee × 2 + 10_000` (NOT µlam/CU formula) | `prioritizationFeeLamports` in Jupiter API is total lamports per tx. Old µlam/CU formula gave wrong result (underestimate at high, hard to follow at low). |
+| Default priority = medium (50k lam/tx) | High (200k) = 4.1% fee drag on 0.01 SOL — makes all trades unprofitable. Medium = 1.1%. Only use high with ≥0.05 SOL positions. |
+| `dynamic_slippage_max_bps` = 500 | Pump.fun tokens are highly volatile. 300 bps caused buy legs to fail on-chain immediately after landing. 500 gives Jupiter more room. |
+| `maxTargetsPerCycle` default 10 | All scanned in parallel so count doesn't increase latency. 10 gives better coverage than old default of 5. |
+| Side-panel auto-bot IS_LIVE hardcoded false | Only the Jupiter Bot page (backend keypair) goes live with real SOL. Side panel is paper-only forever. |
+| 2 consecutive failures before offline banner | Single transient poll failure caused banner to flash. Requires 2 back-to-back failures (~4s) to show. |
+
+---
+
+## What's Next
+
+### AI Scanner
 1. **DEV_DUMPING + RAPID_LP_WITHDRAWAL data** — these two critical flags are coded but always dormant; need a data source for `devDumpPct24h` and `liquidityRemovedPct24h`
 2. **Bundle detection** — populate `bundlePct` / `sniperHold` using a dedicated service
 3. **Token name resolution in wallet scan** — look up symbol/name for imported trades via DexScreener after import
 4. **Birdeye OHLCV** — use candlestick endpoint for proper `volatility1h` calculation
 5. **Online learning** — incremental XGBoost updates without full retrains
 6. **Trade analytics panel** — win rate by risk score bucket, optimal entry conditions
+
+### Jupiter Bot
+7. **Bot spread history** — record per-mint spread observations to identify tokens with recurring spread windows
+8. **Larger position size tuning** — at 0.01 SOL, medium priority fee = 1.1% drag. At 0.05 SOL, same fee = 0.22% drag. Consider scaling position size to improve profitability ratio.
+9. **Slippage-exceeded retry** — on on-chain failure (timed_out=False), requote immediately and retry once before skipping, rather than waiting for the next scan cycle.
 
 ---
 
