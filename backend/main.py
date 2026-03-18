@@ -21,8 +21,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-# Load .env before anything that reads env vars
+# Load .env first, then .env.local (override=False keeps .env values if both set)
 load_dotenv()
+load_dotenv(".env.local", override=False)
 
 # Relative imports work when the package is run as `uvicorn backend.main:app`
 # from the project root, which is the recommended invocation.
@@ -32,17 +33,20 @@ from .services import trade_logger as _trade_logger  # registers BotTrade with B
 from .routers import feedback, predict
 from .routers import model as model_router
 from .routers import bot as bot_router
+from .services.bot_keypair import load_or_generate
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # type: ignore[type-arg]
-    """Create DB tables on startup (idempotent)."""
+    """Create DB tables on startup (idempotent). Load/generate bot keypair."""
     _models.Base.metadata.create_all(bind=engine)
     # Ensure models/ directory exists so the trainer can write artefacts
     models_dir = os.getenv("MODEL_DIR", "./models")
     os.makedirs(models_dir, exist_ok=True)
+    # Load (or generate) the bot signing keypair on startup
+    load_or_generate()
     yield
 
 
@@ -77,7 +81,7 @@ app.add_middleware(
 app.include_router(feedback.router,      prefix="/api", tags=["feedback"])
 app.include_router(predict.router,       prefix="/api", tags=["predict"])
 app.include_router(model_router.router,  prefix="/api", tags=["model"])
-app.include_router(bot_router.router,    prefix="/api", tags=["bot"])
+app.include_router(bot_router.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────

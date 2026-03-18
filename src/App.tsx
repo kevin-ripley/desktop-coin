@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2, Upload } from 'lucide-react';
+import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2, Upload, Bot } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { format } from 'date-fns';
 import { HeaderWallet } from './components/HeaderWallet';
 import { RealBalancePanel } from './components/RealBalancePanel';
+import { JupiterBotPage } from './components/JupiterBotPage';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
 import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
@@ -104,7 +105,7 @@ function fmtPrice(p: number): string {
 
 export function App() {
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
-  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio'>('scanner');
+  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio' | 'bot'>('scanner');
   const [trades, setTrades] = useState<Trade[]>([]);
   const [isBuying, setIsBuying] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -314,6 +315,7 @@ export function App() {
               { id: 'portfolio', label: 'Portfolio', icon: Wallet },
               { id: 'trades', label: 'My Trades', icon: Target },
               { id: 'ai', label: 'AI Lab', icon: Brain },
+              { id: 'bot', label: 'Trading Bot', icon: Bot },
             ].map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
@@ -1362,6 +1364,12 @@ export function App() {
               </div>
             );
           })()}
+
+          {activeTab === 'bot' && (
+            <div className="max-w-5xl mx-auto">
+              <JupiterBotPage />
+            </div>
+          )}
         </div>
 
         {/* Status Footer */}

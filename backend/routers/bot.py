@@ -3,15 +3,17 @@ bot.py
 ------
 FastAPI router for the autonomous bot endpoints.
 
-Endpoints:
-  POST /api/bot/trades/sync  — frontend syncs its localStorage paper trades to the DB
-  GET  /api/bot/trades       — retrieve trade history (query params: status, limit)
-  GET  /api/bot/stats        — aggregate P&L stats
-  GET  /api/bot/status       — simple health/status check (is_paper flag)
+Arbitrage bot control:
+  GET  /api/bot/pubkey        — return the bot's public key (safe to expose)
+  GET  /api/bot/status        — return the current bot state
+  POST /api/bot/start         — start the bot with the given config
+  POST /api/bot/stop          — stop the bot gracefully
+  POST /api/bot/reset         — stop and clear all history
 
-These endpoints are purely informational / persistence — they do NOT
-trigger any Solana transactions.  Real trade execution lives in the
-frontend (Stage 3, requires VITE_TRADING_MODE=LIVE).
+Paper trade persistence:
+  POST /api/bot/trades/sync   — frontend syncs its localStorage paper trades to the DB
+  GET  /api/bot/trades        — retrieve trade history (query params: status, limit)
+  GET  /api/bot/stats         — aggregate P&L stats
 """
 
 from __future__ import annotations
@@ -23,12 +25,33 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..db.database import get_db
+from ..services import bot_service
+from ..services.bot_keypair import get_public_key_str
 from ..services.trade_logger import upsert_trade, get_trades, get_stats, BotTrade
 
-router = APIRouter()
+router = APIRouter(prefix="/api/bot", tags=["bot"])
 
 
-# ── Pydantic schemas ───────────────────────────────────────────────────────
+# ── Arbitrage bot request schema ────────────────────────────────────────────
+
+class StartBotRequest(BaseModel):
+    input_mint:               str   = bot_service.SOL_MINT
+    output_mint:              str   = bot_service.USDC_MINT
+    input_amount_sol:         float = 0.01
+    slippage_bps:             int   = 50
+    dynamic_slippage_max_bps: int   = 300
+    priority_fee_level:       str   = "medium"
+    min_profit_lamports:      int   = 1_000
+    max_price_impact_pct:     float = 1.0
+    min_sol_reserve_lamports: int   = 50_000
+    max_consecutive_errors:   int   = 10
+    tp_lamports:              int   = 0
+    sl_lamports:              int   = 0
+    use_jito:                 bool  = False
+    interval_ms:              int   = 10_000
+
+
+# ── Paper trade schemas ─────────────────────────────────────────────────────
 
 class PaperTradeIn(BaseModel):
     model_config = {"protected_namespaces": ()}
@@ -39,21 +62,21 @@ class PaperTradeIn(BaseModel):
     coin_symbol:      str
     entry_price:      float
     entry_mcap:       float
-    paper_sol_amount: float = 0.1
-    entry_timestamp:  float          # JS ms
-    entry_reason:     Optional[str]  = None
+    paper_sol_amount: float          = 0.1
+    entry_timestamp:  float
+    entry_reason:     Optional[str]   = None
     risk_score:       Optional[float] = None
     sl_price:         Optional[float] = None
     tp_price:         Optional[float] = None
     sl_mcap:          Optional[float] = None
     tp_mcap:          Optional[float] = None
-    status:           str            = "open"
+    status:           str             = "open"
     close_price:      Optional[float] = None
     close_mcap:       Optional[float] = None
     close_timestamp:  Optional[float] = None
     pnl_sol:          Optional[float] = None
     pnl_pct:          Optional[float] = None
-    is_paper:         bool           = True
+    is_paper:         bool            = True
 
 
 class SyncBatchIn(BaseModel):
@@ -104,9 +127,41 @@ def _to_out(t: BotTrade) -> TradeOut:
     )
 
 
-# ── Routes ─────────────────────────────────────────────────────────────────
+# ── Arbitrage bot endpoints ─────────────────────────────────────────────────
 
-@router.post("/bot/trades/sync", tags=["bot"])
+@router.get("/pubkey")
+async def get_pubkey() -> dict:
+    """Return the bot's Solana public key. Fund this address before going live."""
+    return {"public_key": get_public_key_str()}
+
+
+@router.get("/status")
+async def get_status() -> dict:
+    """Return the full current bot state including round-trip history."""
+    return bot_service.get_state()
+
+
+@router.post("/start")
+async def start_bot(req: StartBotRequest) -> dict:
+    """Start the bot with the provided configuration."""
+    return await bot_service.start_bot(req.model_dump())
+
+
+@router.post("/stop")
+async def stop_bot() -> dict:
+    """Stop the running bot gracefully."""
+    return await bot_service.stop_bot()
+
+
+@router.post("/reset")
+async def reset_bot() -> dict:
+    """Stop the bot and clear all round-trip history."""
+    return await bot_service.reset_bot()
+
+
+# ── Paper trade persistence endpoints ──────────────────────────────────────
+
+@router.post("/trades/sync")
 def sync_trades(body: SyncBatchIn, db: Session = Depends(get_db)):
     """Sync paper trades from frontend localStorage to the SQLite DB."""
     saved = 0
@@ -116,7 +171,7 @@ def sync_trades(body: SyncBatchIn, db: Session = Depends(get_db)):
     return {"synced": saved}
 
 
-@router.get("/bot/trades", tags=["bot"])
+@router.get("/trades")
 def list_trades(
     status: Optional[str] = None,
     limit: int = 100,
@@ -129,17 +184,7 @@ def list_trades(
     return {"trades": [_to_out(t) for t in trades]}
 
 
-@router.get("/bot/stats", tags=["bot"])
+@router.get("/stats")
 def bot_stats(db: Session = Depends(get_db)):
     """Return aggregate P&L stats for paper trades."""
     return get_stats(db, is_paper=True)
-
-
-@router.get("/bot/status", tags=["bot"])
-def bot_status():
-    """Simple status check — confirms the bot API is available."""
-    return {
-        "status":   "ok",
-        "mode":     "paper",
-        "service":  "desktopcoin-bot",
-    }
