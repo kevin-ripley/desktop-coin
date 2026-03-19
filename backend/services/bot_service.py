@@ -938,6 +938,7 @@ async def _run_bot(config: BotConfig) -> None:
                 return
             await asyncio.sleep(config.interval_ms / 1000)
             cycle_idx += 1
+            _state.cycle_count = cycle_idx
             continue
 
         # ── Fetch forward quote (roundtrip) ────────────────────────────────
@@ -1226,6 +1227,7 @@ async def _run_bot(config: BotConfig) -> None:
 
         await asyncio.sleep(config.interval_ms / 1000)
         cycle_idx += 1
+        _state.cycle_count = cycle_idx
 
 
 # ── Public API (called by the router) ─────────────────────────────────────
