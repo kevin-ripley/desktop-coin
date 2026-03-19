@@ -40,6 +40,16 @@ from backend.services.sniper_service import (
     DEFAULT_STOP_LOSS_PCT, DEFAULT_TAKE_PROFIT_PCT, PUMP_FEE_PCT,
     _sol_price_cache,
 )
+
+# Async helpers — wrap async service functions for sync test calls
+def _start(cfg: dict) -> dict:
+    return asyncio.get_event_loop().run_until_complete(start_sniper(cfg))
+
+def _stop() -> dict:
+    return asyncio.get_event_loop().run_until_complete(stop_sniper())
+
+def _reset() -> dict:
+    return asyncio.get_event_loop().run_until_complete(reset_sniper())
 import backend.services.sniper_service as svc
 
 
@@ -112,9 +122,9 @@ def set_sol_price():
 @pytest.fixture(autouse=True)
 def reset_sniper_state():
     """Reset sniper state before each test."""
-    reset_sniper()
+    _reset()
     yield
-    reset_sniper()
+    _reset()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -449,31 +459,31 @@ class TestCandidateManagement:
 class TestBotLifecycle:
 
     def test_start_and_stop(self):
-        result = start_sniper({"strategy": "survivor"})
+        result = _start({"strategy": "survivor"})
         assert result["ok"] is True
         state = get_state()
         assert state["is_running"] is True
 
-        stop_result = stop_sniper()
+        stop_result = _stop()
         assert stop_result["ok"] is True
         state = get_state()
         assert state["is_running"] is False
 
     def test_double_start_rejected(self):
-        start_sniper({"strategy": "survivor"})
-        result2 = start_sniper({"strategy": "pregrad"})
+        _start({"strategy": "survivor"})
+        result2 = _start({"strategy": "pregrad"})
         assert result2["ok"] is False
         assert "already running" in result2["error"].lower()
-        stop_sniper()
+        _stop()
 
     def test_reset_clears_state(self):
-        start_sniper({"strategy": "survivor"})
-        stop_sniper()
+        _start({"strategy": "survivor"})
+        _stop()
         # Inject a fake trade to verify reset clears it
         svc._state.total_trades = 10
         svc._state.wins         = 7
         svc._state.total_pnl_sol = 0.5
-        reset_sniper()
+        _reset()
         state = get_state()
         assert state["stats"]["total_trades"] == 0
         assert state["stats"]["wins"]         == 0
@@ -508,12 +518,12 @@ class TestConfigDefaults:
         assert cfg.require_revoked_mint is True
 
     def test_start_applies_custom_config(self):
-        start_sniper({"strategy": "pregrad", "position_sol": 0.25, "max_positions": 3})
+        _start({"strategy": "pregrad", "position_sol": 0.25, "max_positions": 3})
         state = get_state()
         assert state["config"]["strategy"]       == "pregrad"
         assert state["config"]["position_sol"]   == 0.25
         assert state["config"]["max_positions"]  == 3
-        stop_sniper()
+        _stop()
 
     def test_pump_fee_constant(self):
         """Pump.fun takes 1% per leg — verify the constant is right."""

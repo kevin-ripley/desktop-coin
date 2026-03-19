@@ -70,31 +70,31 @@ class UpdateCandidatesRequest(BaseModel):
 # ── Endpoints ───────────────────────────────────────────────────────────────
 
 @router.get("/status")
-def sniper_status() -> dict:
+async def sniper_status() -> dict:
     """Return full sniper state: running status, open positions, stats."""
     return sniper_service.get_state()
 
 
 @router.post("/start")
-def start_sniper(req: StartSniperRequest) -> dict:
+async def start_sniper(req: StartSniperRequest) -> dict:
     """Start the sniper with the given configuration."""
-    return sniper_service.start_sniper(req.model_dump())
+    return await sniper_service.start_sniper(req.model_dump())
 
 
 @router.post("/stop")
-def stop_sniper() -> dict:
+async def stop_sniper() -> dict:
     """Stop the sniper gracefully and return final stats."""
-    return sniper_service.stop_sniper()
+    return await sniper_service.stop_sniper()
 
 
 @router.post("/reset")
-def reset_sniper() -> dict:
+async def reset_sniper() -> dict:
     """Stop the sniper and clear all positions, trades, and logs."""
-    return sniper_service.reset_sniper()
+    return await sniper_service.reset_sniper()
 
 
 @router.patch("/candidates")
-def update_candidates(req: UpdateCandidatesRequest) -> dict:
+async def update_candidates(req: UpdateCandidatesRequest) -> dict:
     """
     Frontend pushes its current scanner token list here every poll cycle.
     The sniper service evaluates these against its entry filters.
@@ -104,7 +104,7 @@ def update_candidates(req: UpdateCandidatesRequest) -> dict:
 
 
 @router.get("/trades")
-def get_trades(
+async def get_trades(
     limit:    int           = 100,
     strategy: Optional[str] = None,
 ) -> dict:
@@ -126,6 +126,6 @@ def get_trades(
 
 
 @router.get("/logs")
-def get_logs(limit: int = 200) -> dict:
+async def get_logs(limit: int = 200) -> dict:
     """Return diagnostic log buffer, newest first."""
     return {"logs": sniper_service.get_logs(limit=limit)}

@@ -766,7 +766,7 @@ async def _run_sniper(cfg: SniperConfig) -> None:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def start_sniper(config_dict: dict) -> dict:
+async def start_sniper(config_dict: dict) -> dict:
     """Start the sniper with the given config. Returns immediately (async loop in background)."""
     global _task
 
@@ -787,28 +787,22 @@ def start_sniper(config_dict: dict) -> dict:
         require_revoked_mint = bool(config_dict.get("require_revoked_mint", True)),
     )
     _state.config     = config_dict
-    # Set is_running synchronously so callers see the new state immediately,
-    # before the async task has had a chance to execute its first cycle.
-    _state.is_running = True
+    _state.is_running = True  # set synchronously so status reads reflect it immediately
 
-    try:
-        loop = asyncio.get_running_loop()
-        _task = loop.create_task(_run_sniper(cfg))
-    except RuntimeError:
-        # No running event loop (e.g. test environment without uvicorn).
-        # The task will be created when an event loop is next available.
-        _task = None
+    # asyncio.create_task() works because this is an async function called from
+    # an async FastAPI endpoint — we're already inside the event loop.
+    _task = asyncio.create_task(_run_sniper(cfg))
 
     return {"ok": True, "message": f"Sniper started | strategy={cfg.strategy}"}
 
 
-def stop_sniper() -> dict:
+async def stop_sniper() -> dict:
     """Stop the sniper gracefully."""
     global _task
-    _state.is_running = False
+    _state.is_running     = False
+    _state.stopped_reason = "manual_stop"
     if _task and not _task.done():
         _task.cancel()
-    _state.stopped_reason = "manual_stop"
     _log("INFO", "Sniper stopped by user")
     return {
         "ok":            True,
@@ -819,12 +813,12 @@ def stop_sniper() -> dict:
     }
 
 
-def reset_sniper() -> dict:
+async def reset_sniper() -> dict:
     """Stop the sniper and clear all state."""
     global _state, _trade_counter, _recently_traded
-    stop_sniper()
-    _state          = _SniperState()
-    _trade_counter  = 0
+    await stop_sniper()
+    _state           = _SniperState()
+    _trade_counter   = 0
     _recently_traded = {}
     _LOG_BUFFER.clear()
     return {"ok": True, "message": "Sniper reset"}
