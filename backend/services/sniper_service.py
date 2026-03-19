@@ -383,28 +383,50 @@ def _passes_pregrad_filter(c: SniperCandidate, cfg: SniperConfig) -> tuple[bool,
 
 # ── DexScreener price enrichment ──────────────────────────────────────────────
 
-async def _fetch_dex_price(mint: str) -> Optional[dict]:
-    """Fetch fresh price/MC/volume from DexScreener for a token."""
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(f"{DEXSCREENER_URL}{mint}")
+def _parse_dex_pair(pair: dict) -> dict:
+    return {
+        "price_usd":     float(pair.get("priceUsd") or 0),
+        "mc_usd":        float(pair.get("fdv") or pair.get("marketCap") or 0),
+        "liquidity_usd": float((pair.get("liquidity") or {}).get("usd", 0) or 0),
+        "volume_h1_usd": float((pair.get("volume") or {}).get("h1", 0) or 0),
+    }
+
+
+async def _fetch_dex_prices_batch(mints: list[str]) -> dict[str, dict]:
+    """
+    Fetch fresh prices for up to 30 mints in one DexScreener request.
+    Returns {mint: {price_usd, mc_usd, liquidity_usd, volume_h1_usd}}.
+    """
+    if not mints:
+        return {}
+    results: dict[str, dict] = {}
+    # DexScreener allows up to 30 comma-separated addresses per request
+    CHUNK = 30
+    for i in range(0, len(mints), CHUNK):
+        chunk = mints[i:i + CHUNK]
+        addr_str = ",".join(chunk)
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"{DEXSCREENER_URL}{addr_str}")
             if resp.status_code != 200:
-                return None
-            data = resp.json()
+                _log("DEBUG", f"DexScreener batch {i//CHUNK+1} returned {resp.status_code}")
+                continue
+            data  = resp.json()
             pairs = data.get("pairs") or []
-            # Pick the pair with highest liquidity (most reliable price)
-            if not pairs:
-                return None
-            best = max(pairs, key=lambda p: float(p.get("liquidity", {}).get("usd", 0) or 0))
-            return {
-                "price_usd":     float(best.get("priceUsd") or 0),
-                "mc_usd":        float(best.get("fdv") or best.get("marketCap") or 0),
-                "liquidity_usd": float(best.get("liquidity", {}).get("usd", 0) or 0),
-                "volume_h1_usd": float(best.get("volume", {}).get("h1", 0) or 0),
-            }
-    except Exception as exc:
-        _log("DEBUG", f"DexScreener fetch failed for {mint[:8]}: {exc}")
-        return None
+            # Group pairs by base-token address, pick highest-liquidity pair per mint
+            by_mint: dict[str, list] = {}
+            for p in pairs:
+                base = (p.get("baseToken") or {}).get("address", "")
+                if base:
+                    by_mint.setdefault(base, []).append(p)
+            for mint in chunk:
+                mint_pairs = by_mint.get(mint, [])
+                if mint_pairs:
+                    best = max(mint_pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd", 0) or 0))
+                    results[mint] = _parse_dex_pair(best)
+        except Exception as exc:
+            _log("DEBUG", f"DexScreener batch fetch error: {exc}")
+    return results
 
 
 # ── Trade execution (paper or live) ─────────────────────────────────────────
@@ -545,16 +567,14 @@ async def _manage_positions(cfg: SniperConfig) -> None:
     if not _state.open_positions:
         return
 
-    # Fetch current prices for all open positions in parallel
+    # Fetch current prices for all open positions (batched — usually ≤ 5 mints)
     mint_list = list({p.mint for p in _state.open_positions})
     price_map: dict[str, float] = {}
 
-    tasks = {mint: _fetch_dex_price(mint) for mint in mint_list}
-    results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-
-    for mint, result in zip(tasks.keys(), results):
-        if isinstance(result, dict) and result.get("price_usd", 0) > 0:
-            price_map[mint] = result["price_usd"]
+    batch = await _fetch_dex_prices_batch(mint_list)
+    for mint, info in batch.items():
+        if info.get("price_usd", 0) > 0:
+            price_map[mint] = info["price_usd"]
 
     to_close: list[tuple[OpenPosition, str]] = []  # (pos, exit_reason)
 
@@ -655,21 +675,19 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
 
     _log("DEBUG", f"Evaluating {len(candidates_to_check)} candidates ({slots_available} slots)")
 
-    # Enrich with fresh DexScreener prices in parallel
-    enrich_tasks = [_fetch_dex_price(c.mint) for c in candidates_to_check]
-    enrich_results = await asyncio.gather(*enrich_tasks, return_exceptions=True)
-
-    for c, result in zip(candidates_to_check, enrich_results):
-        if isinstance(result, dict):
-            if result.get("price_usd", 0) > 0:
-                c.latest_price_usd = result["price_usd"]
-            if result.get("mc_usd", 0) > 0:
-                c.latest_mc_usd = result["mc_usd"]
-            if result.get("liquidity_usd", 0) > 0:
-                c.liquidity_usd = result["liquidity_usd"]
-            c.enriched_at = int(time.time() * 1000)
+    # Candidates already arrive pre-enriched from the frontend's DexScreener calls.
+    # Use that data directly — avoids redundant per-token API calls that cause rate limiting.
+    now_ms = int(time.time() * 1000)
+    for c in candidates_to_check:
+        if c.price_usd > 0 and c.latest_price_usd == 0:
+            c.latest_price_usd = c.price_usd
+        if c.mc_usd > 0 and c.latest_mc_usd == 0:
+            c.latest_mc_usd = c.mc_usd
+        c.enriched_at = now_ms
 
     bought_count = 0
+    rejection_reasons: dict[str, int] = {}   # reason → count (for compact log)
+
     for c in candidates_to_check:
         if bought_count >= slots_available:
             break
@@ -681,14 +699,17 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
             if ok:
                 strategy_matches.append("survivor")
             else:
-                _log("DEBUG", f"SKIP [{c.symbol}] survivor: {reason}")
+                # Collapse first clause of reason into a bucket key
+                bucket = reason.split(" ")[0]
+                rejection_reasons[bucket] = rejection_reasons.get(bucket, 0) + 1
 
         if cfg.strategy in ("pregrad", "both"):
             ok, reason = _passes_pregrad_filter(c, cfg)
             if ok:
                 strategy_matches.append("pregrad")
             else:
-                _log("DEBUG", f"SKIP [{c.symbol}] pregrad: {reason}")
+                bucket = reason.split(" ")[0]
+                rejection_reasons[bucket] = rejection_reasons.get(bucket, 0) + 1
 
         if not strategy_matches:
             continue
@@ -703,6 +724,11 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
 
             if bought_count >= slots_available:
                 break
+
+    # Log a single compact rejection summary instead of one line per token
+    if rejection_reasons and bought_count == 0:
+        summary = ", ".join(f"{k}×{v}" for k, v in sorted(rejection_reasons.items(), key=lambda x: -x[1]))
+        _log("DEBUG", f"All {len(candidates_to_check)} candidates filtered — top reasons: {summary}")
 
 
 # ── Main bot loop ─────────────────────────────────────────────────────────────

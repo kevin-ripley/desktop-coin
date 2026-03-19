@@ -33,29 +33,33 @@ import {
   type SniperCandidate,
 } from '../services/sniperApiService';
 
-// ── Coin type from App.tsx ──────────────────────────────────────────────────
+// ── Coin type — matches App.tsx Coin interface exactly ─────────────────────
 
 interface Coin {
-  address:       string;
-  name:          string;
-  symbol:        string;
-  mc?:           number;
-  price?:        number;
-  volume5m?:     number;
-  volumeH1?:     number;
-  volumeH6?:     number;
-  holderCount?:  number;
-  botVolumeRatio?: number;
-  liquidityUsd?: number;
-  createdAt?:    number;       // unix ms
-  riskScore?:    number;
-  mintRevoked?:  boolean;
-  hasSocials?:   boolean;
-  lpLocked?:     boolean;
-  devHoldPct?:   number;
-  priceChangeM5?: number;
-  priceChangeH1?: number;
-  buyPressureH1?: number;
+  address:          string;
+  name:             string;
+  symbol:           string;
+  age:              number;              // minutes since creation
+  mc:               number;             // market cap USD
+  volume5m:         number;
+  price:            number;
+  holders:          number;             // holder count (0 = unknown)
+  devHold:          number;             // % — -1 = not loaded
+  quickRiskScore?:  number;             // 0-100 AI score
+  createdTimestamp?: number;            // unix ms
+  isGraduated?:     boolean;            // true = on Raydium (LP locked proxy)
+  twitter?:         string | null;
+  telegram?:        string | null;
+  website?:         string | null;
+  // Fields populated by DexScreener enrichment (via useRiskAnalysis)
+  priceChangeM5?:   number;
+  priceChangeH1?:   number;
+  volumeH1?:        number;
+  volumeH6?:        number;
+  botVolumeRatio?:  number;
+  liquidityUsd?:    number;
+  buyPressureH1?:   number;
+  mintRevoked?:     boolean;
 }
 
 interface SniperBotPageProps {
@@ -120,9 +124,9 @@ function strategyBadge(s: string) {
 // Convert a Coin from the scanner into a SniperCandidate for the backend
 function coinToCandidate(coin: Coin): SniperCandidate | null {
   if (!coin.address) return null;
-  const ageSec = coin.createdAt
-    ? Math.floor((Date.now() - coin.createdAt) / 1000)
-    : 0;
+  const ageSec = coin.createdTimestamp
+    ? Math.floor((Date.now() - coin.createdTimestamp) / 1000)
+    : Math.floor(coin.age * 60); // age is in minutes → convert to seconds
   return {
     mint:             coin.address,
     symbol:           coin.symbol ?? '???',
@@ -133,14 +137,14 @@ function coinToCandidate(coin: Coin): SniperCandidate | null {
     volume_h1_usd:    coin.volumeH1 ?? 0,
     volume_h6_usd:    coin.volumeH6 ?? 0,
     bot_volume_ratio: coin.botVolumeRatio ?? 0,
-    holder_count:     coin.holderCount    ?? 0,
+    holder_count:     coin.holders        ?? 0,
     liquidity_usd:    coin.liquidityUsd   ?? 0,
     age_seconds:      ageSec,
-    risk_score:       coin.riskScore      ?? 100,
+    risk_score:       coin.quickRiskScore ?? 100,
     mint_revoked:     coin.mintRevoked    ?? false,
-    has_socials:      coin.hasSocials     ?? false,
-    lp_locked:        coin.lpLocked       ?? false,
-    dev_hold_pct:     coin.devHoldPct     ?? 0,
+    has_socials:      !!(coin.twitter || coin.telegram || coin.website),
+    lp_locked:        coin.isGraduated    ?? false,
+    dev_hold_pct:     coin.devHold >= 0   ? coin.devHold : 0,
     price_change_5m:  coin.priceChangeM5  ?? 0,
     price_change_h1:  coin.priceChangeH1  ?? 0,
     buy_pressure_h1:  coin.buyPressureH1  ?? 0.5,
@@ -178,7 +182,11 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
   const [showOfflineBanner, setShowOfflineBanner] = useState(false);
   const [logFilter, setLogFilter] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
   const [activeTab, setActiveTab] = useState<'positions' | 'trades' | 'logs'>('positions');
-  const pushCooldown = useRef<number>(0);
+  // Keep a ref to latest coins so the push interval always reads fresh data
+  const coinsRef = useRef<Coin[]>(coins);
+  useEffect(() => { coinsRef.current = coins; }, [coins]);
+
+  const isRunningRef = useRef(false);
 
   // ── Polling ────────────────────────────────────────────────────────────────
 
@@ -186,6 +194,7 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
     const s = await getSniperStatus();
     if (s) {
       setStatus(s);
+      isRunningRef.current = s.is_running;
       failStreak.current = 0;
       setBackendOnline(true);
     } else {
@@ -199,33 +208,32 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
     if (l.length > 0) setLogs(l);
   }, []);
 
-  useEffect(() => {
-    const statusInterval = setInterval(pollStatus, 3_000);
-    const logsInterval   = setInterval(pollLogs, 5_000);
-    pollStatus();
-    pollLogs();
-    return () => {
-      clearInterval(statusInterval);
-      clearInterval(logsInterval);
-    };
-  }, [pollStatus, pollLogs]);
+  // ── Push candidates on a fixed 8s interval (not reactive on coins ref) ────
 
-  // ── Push candidates from scanner (debounced to every 5s) ──────────────────
-
-  useEffect(() => {
-    if (!status?.is_running) return;
-    const now = Date.now();
-    if (now - pushCooldown.current < 5_000) return;
-    pushCooldown.current = now;
-
-    const candidates = coins
+  const pushCandidates = useCallback(() => {
+    if (!isRunningRef.current) return;
+    const candidates = coinsRef.current
       .map(coinToCandidate)
       .filter((c): c is SniperCandidate => c !== null);
-
     if (candidates.length > 0) {
       pushSniperCandidates(candidates).catch(() => undefined);
     }
-  }, [coins, status?.is_running]);
+  }, []);
+
+  useEffect(() => {
+    const statusInterval = setInterval(pollStatus, 3_000);
+    const logsInterval   = setInterval(pollLogs, 5_000);
+    const pushInterval   = setInterval(pushCandidates, 8_000);
+    pollStatus();
+    pollLogs();
+    // Immediate push on mount (if already running)
+    pushCandidates();
+    return () => {
+      clearInterval(statusInterval);
+      clearInterval(logsInterval);
+      clearInterval(pushInterval);
+    };
+  }, [pollStatus, pollLogs, pushCandidates]);
 
   // ── Actions ────────────────────────────────────────────────────────────────
 

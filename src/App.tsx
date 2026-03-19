@@ -1378,7 +1378,7 @@ export function App() {
 
           {activeTab === 'sniper' && (
             <div className="max-w-5xl mx-auto">
-              <SniperBotPage coins={coins} />
+              <SniperBotPage coins={allCoins} />
             </div>
           )}
         </div>
