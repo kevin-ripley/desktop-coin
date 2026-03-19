@@ -85,6 +85,12 @@ class SniperConfig:
     min_liquidity_usd:  float = MIN_LIQUIDITY_USD
     interval_ms:        int   = 5_000        # evaluation cycle interval
     require_revoked_mint: bool = True        # reject tokens with active mint authority
+    # Configurable windows — override the hardcoded constants for testing
+    mc_min_usd:         float = SURVIVOR_MC_LOW_USD    # default 15 000
+    mc_max_usd:         float = SURVIVOR_MC_HIGH_USD   # default 60 000
+    min_age_seconds:    int   = SURVIVOR_MIN_AGE_SEC   # default 90s
+    max_age_seconds:    int   = SURVIVOR_MAX_AGE_SEC   # default 480s
+    min_buy_pressure:   float = 0.45                   # h1 buys / total txns
 
 
 # ── Position / Trade models ───────────────────────────────────────────────────
@@ -285,12 +291,12 @@ def _passes_survivor_filter(c: SniperCandidate, cfg: SniperConfig) -> tuple[bool
     """
     # 1. MC in survivor window
     mc = c.latest_mc_usd or c.mc_usd
-    if not (SURVIVOR_MC_LOW_USD <= mc <= SURVIVOR_MC_HIGH_USD):
-        return False, f"MC ${mc:,.0f} outside survivor window ${SURVIVOR_MC_LOW_USD:,}-${SURVIVOR_MC_HIGH_USD:,}"
+    if not (cfg.mc_min_usd <= mc <= cfg.mc_max_usd):
+        return False, f"MC ${mc:,.0f} outside window ${cfg.mc_min_usd:,.0f}-${cfg.mc_max_usd:,.0f}"
 
     # 2. Age in survivor window
-    if not (SURVIVOR_MIN_AGE_SEC <= c.age_seconds <= SURVIVOR_MAX_AGE_SEC):
-        return False, f"Age {c.age_seconds}s outside survivor window {SURVIVOR_MIN_AGE_SEC}-{SURVIVOR_MAX_AGE_SEC}s"
+    if not (cfg.min_age_seconds <= c.age_seconds <= cfg.max_age_seconds):
+        return False, f"Age {c.age_seconds}s outside window {cfg.min_age_seconds}-{cfg.max_age_seconds}s"
 
     # 3. Honeypot check: freeze authority = instant reject
     if cfg.require_revoked_mint and not c.mint_revoked:
@@ -322,8 +328,8 @@ def _passes_survivor_filter(c: SniperCandidate, cfg: SniperConfig) -> tuple[bool
         return False, f"Volume decelerating: h1 ${c.volume_h1_usd:,.0f} < 80% of avg ${avg_h1_from_h6:,.0f}"
 
     # 10. Buy pressure
-    if c.buy_pressure_h1 < 0.45:
-        return False, f"Sell pressure dominant: buy ratio {c.buy_pressure_h1:.2f} < 0.45"
+    if c.buy_pressure_h1 < cfg.min_buy_pressure:
+        return False, f"Sell pressure dominant: buy ratio {c.buy_pressure_h1:.2f} < {cfg.min_buy_pressure}"
 
     # 11. No extreme recent dumps (could be post-sniper-dump trap)
     if c.price_change_5m < -20:
@@ -785,6 +791,11 @@ async def start_sniper(config_dict: dict) -> dict:
         min_liquidity_usd= float(config_dict.get("min_liquidity_usd", MIN_LIQUIDITY_USD)),
         interval_ms      = int(config_dict.get("interval_ms", 5_000)),
         require_revoked_mint = bool(config_dict.get("require_revoked_mint", True)),
+        mc_min_usd           = float(config_dict.get("mc_min_usd",       SURVIVOR_MC_LOW_USD)),
+        mc_max_usd           = float(config_dict.get("mc_max_usd",       SURVIVOR_MC_HIGH_USD)),
+        min_age_seconds      = int(config_dict.get("min_age_seconds",    SURVIVOR_MIN_AGE_SEC)),
+        max_age_seconds      = int(config_dict.get("max_age_seconds",    SURVIVOR_MAX_AGE_SEC)),
+        min_buy_pressure     = float(config_dict.get("min_buy_pressure", 0.45)),
     )
     _state.config     = config_dict
     _state.is_running = True  # set synchronously so status reads reflect it immediately

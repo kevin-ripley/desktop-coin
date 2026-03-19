@@ -31,6 +31,12 @@ export interface SniperConfig {
   min_liquidity_usd:   number;    // minimum USD liquidity
   interval_ms:         number;    // evaluation cycle interval in ms
   require_revoked_mint: boolean;  // reject tokens with active mint authority
+  // Configurable windows (widen for testing)
+  mc_min_usd:          number;    // minimum MC to consider ($)
+  mc_max_usd:          number;    // maximum MC to consider ($)
+  min_age_seconds:     number;    // minimum token age in seconds
+  max_age_seconds:     number;    // maximum token age in seconds
+  min_buy_pressure:    number;    // minimum buy ratio (0-1)
 }
 
 export interface SniperPosition {
@@ -133,6 +139,26 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   min_liquidity_usd:   5_000,
   interval_ms:         5_000,
   require_revoked_mint: true,
+  mc_min_usd:          15_000,
+  mc_max_usd:          60_000,
+  min_age_seconds:     90,
+  max_age_seconds:     480,
+  min_buy_pressure:    0.45,
+};
+
+/** Loose config for paper testing — passes nearly all tokens through. */
+export const TEST_SNIPER_CONFIG: SniperConfig = {
+  ...DEFAULT_SNIPER_CONFIG,
+  require_revoked_mint: false,
+  min_holder_count:     5,
+  max_risk_score:       90,
+  max_bot_ratio:        0.95,
+  min_liquidity_usd:    500,
+  mc_min_usd:           1_000,
+  mc_max_usd:           500_000,
+  min_age_seconds:      0,
+  max_age_seconds:      86_400,   // 24h
+  min_buy_pressure:     0.0,
 };
 
 // ── API helpers ────────────────────────────────────────────────────────────

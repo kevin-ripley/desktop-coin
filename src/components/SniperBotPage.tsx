@@ -25,7 +25,7 @@ import {
   Activity, AlertTriangle, Shield, Zap, BarChart2, Clock, Eye,
 } from 'lucide-react';
 import {
-  DEFAULT_SNIPER_CONFIG,
+  DEFAULT_SNIPER_CONFIG, TEST_SNIPER_CONFIG,
   startSniper, stopSniper, resetSniper,
   getSniperStatus, pushSniperCandidates, getSniperLogs,
   type SniperConfig, type SniperStatus,
@@ -327,9 +327,24 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
 
         {/* Config Card */}
         <div className="bg-gray-800/60 border border-gray-700 rounded-lg p-4 xl:col-span-1">
-          <h3 className="text-white text-sm font-medium mb-3 flex items-center gap-2">
-            <Zap className="w-4 h-4 text-yellow-400" /> Strategy Config
-          </h3>
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-white text-sm font-medium flex items-center gap-2">
+              <Zap className="w-4 h-4 text-yellow-400" /> Strategy Config
+            </h3>
+            {/* Test Mode toggle */}
+            <button
+              onClick={() => setConfig(isRunning ? config : config.mc_min_usd <= 1_500 ? DEFAULT_SNIPER_CONFIG : TEST_SNIPER_CONFIG)}
+              disabled={isRunning}
+              className={`px-2 py-0.5 text-xs rounded border transition-colors disabled:opacity-40 ${
+                config.mc_min_usd <= 1_500
+                  ? 'bg-orange-900/50 border-orange-700 text-orange-300'
+                  : 'bg-gray-700/40 border-gray-600 text-gray-400 hover:border-gray-500'
+              }`}
+              title="Test Mode: loosens all filters so you can verify the bot is seeing tokens"
+            >
+              {config.mc_min_usd <= 1_500 ? '⚠ TEST MODE' : 'Test Mode'}
+            </button>
+          </div>
 
           {/* Strategy selector */}
           <div className="mb-3">
@@ -421,6 +436,50 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
                 type="number" min={10} max={200} step={5}
                 value={config.min_holder_count}
                 onChange={e => setConfig(c => ({ ...c, min_holder_count: +e.target.value }))}
+                disabled={isRunning}
+                className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+              />
+            </div>
+          </div>
+
+          {/* MC range + age range */}
+          <div className="grid grid-cols-2 gap-2 mt-2">
+            <div>
+              <label className="block text-gray-400 text-xs mb-1">MC Min ($)</label>
+              <input
+                type="number" min={0} step={1000}
+                value={config.mc_min_usd}
+                onChange={e => setConfig(c => ({ ...c, mc_min_usd: +e.target.value }))}
+                disabled={isRunning}
+                className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+              />
+            </div>
+            <div>
+              <label className="block text-gray-400 text-xs mb-1">MC Max ($)</label>
+              <input
+                type="number" min={0} step={1000}
+                value={config.mc_max_usd}
+                onChange={e => setConfig(c => ({ ...c, mc_max_usd: +e.target.value }))}
+                disabled={isRunning}
+                className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+              />
+            </div>
+            <div>
+              <label className="block text-gray-400 text-xs mb-1">Min Age (s)</label>
+              <input
+                type="number" min={0} step={10}
+                value={config.min_age_seconds}
+                onChange={e => setConfig(c => ({ ...c, min_age_seconds: +e.target.value }))}
+                disabled={isRunning}
+                className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+              />
+            </div>
+            <div>
+              <label className="block text-gray-400 text-xs mb-1">Max Age (s)</label>
+              <input
+                type="number" min={0} step={60}
+                value={config.max_age_seconds}
+                onChange={e => setConfig(c => ({ ...c, max_age_seconds: +e.target.value }))}
                 disabled={isRunning}
                 className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
               />

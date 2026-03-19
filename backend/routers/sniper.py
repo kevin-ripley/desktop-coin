@@ -38,6 +38,12 @@ class StartSniperRequest(BaseModel):
     min_liquidity_usd:   float = 5_000.0
     interval_ms:         int   = 5_000
     require_revoked_mint: bool = True
+    # Configurable windows (widen for testing)
+    mc_min_usd:          float = 15_000.0
+    mc_max_usd:          float = 60_000.0
+    min_age_seconds:     int   = 90
+    max_age_seconds:     int   = 480
+    min_buy_pressure:    float = 0.45
 
 
 class CandidateSchema(BaseModel):
