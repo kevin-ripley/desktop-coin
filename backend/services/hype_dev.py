@@ -33,6 +33,7 @@ import time
 from typing import Optional
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..db.database import SessionLocal
@@ -218,15 +219,31 @@ async def score_dev(pubkey: str, token_mint: str, launch_ts: int) -> tuple[float
                     wallet_age_days = wallet_age_days,
                     last_updated_ts = now_ms,
                 )
-                db.add(wallet)
+                try:
+                    db.add(wallet)
+                    db.commit()
+                except IntegrityError:
+                    # Another concurrent request already inserted — re-fetch and update
+                    db.rollback()
+                    wallet = db.get(DevWallet, pubkey)
+                    if wallet:
+                        wallet.sol_balance     = sol_balance
+                        wallet.total_launches  = max(wallet.total_launches, launch_count)
+                        wallet.graduated_count = max(wallet.graduated_count, graduated_count)
+                        wallet.wallet_age_days = wallet_age_days
+                        wallet.last_updated_ts = now_ms
+                        db.commit()
+                    else:
+                        # Extremely unlikely — just return neutral
+                        return 5.0, {"reason": "db_race"}
             else:
                 wallet.sol_balance     = sol_balance
                 wallet.total_launches  = max(wallet.total_launches, launch_count)
                 wallet.graduated_count = max(wallet.graduated_count, graduated_count)
                 wallet.wallet_age_days = wallet_age_days
                 wallet.last_updated_ts = now_ms
+                db.commit()
 
-            db.commit()
             db.refresh(wallet)
 
         # ── Register this token launch ────────────────────────────────────────

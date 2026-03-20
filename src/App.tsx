@@ -8,6 +8,7 @@ import { JupiterBotPage } from './components/JupiterBotPage';
 import SniperBotPage from './components/SniperBotPage';
 import HypeScoreBadge from './components/HypeScoreBadge';
 import HypeDetailPanel from './components/HypeDetailPanel';
+import type { HypeResult } from './services/hypcApiService';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
 import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
@@ -74,6 +75,7 @@ export interface Coin {
   // Hype Sentiment Engine
   hypeScore?: number;       // 0-100 aggregated hype score
   hypeGrade?: 'S' | 'A' | 'B' | 'C' | 'D';
+  hypeResult?: HypeResult;  // full breakdown for HypeDetailPanel
 }
 
 interface Trade {
@@ -837,23 +839,8 @@ export function App() {
                           priceHistory={selectedCoin.priceHistory}
                         />
                       )}
-                      {(selectedCoin.hypeScore !== undefined || selectedCoin.hypeGrade !== undefined) && (
-                        <HypeDetailPanel
-                          result={selectedCoin.hypeScore !== undefined ? {
-                            mint:             selectedCoin.address,
-                            hype_score:       selectedCoin.hypeScore,
-                            hype_grade:       selectedCoin.hypeGrade ?? 'C',
-                            meta_score:       5,
-                            dev_score:        5,
-                            community_score:  5,
-                            velocity_score:   5,
-                            ollama_type:      '',
-                            ollama_confidence:0,
-                            flags:            [],
-                            computed_at:      0,
-                            outcome:          'unknown',
-                          } : null}
-                        />
+                      {selectedCoin.hypeResult && (
+                        <HypeDetailPanel result={selectedCoin.hypeResult} />
                       )}
                     </div>
                   </div>

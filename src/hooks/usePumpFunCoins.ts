@@ -195,7 +195,7 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
               prev.map((c) =>
                 c.address !== token.mint
                   ? c
-                  : { ...c, hypeScore: result.hype_score, hypeGrade: result.hype_grade }
+                  : { ...c, hypeScore: result.hype_score, hypeGrade: result.hype_grade, hypeResult: result }
               )
             );
           }).catch(() => undefined);
