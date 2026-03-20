@@ -171,7 +171,12 @@ export function App() {
     const live = allCoins.find(c => c.address === selectedCoin.address);
     if (!live) return;
     // Only update if something meaningful changed to avoid re-triggering analysis
-    if (live.price !== selectedCoin.price || live.mc !== selectedCoin.mc) {
+    if (
+      live.price      !== selectedCoin.price      ||
+      live.mc         !== selectedCoin.mc         ||
+      live.hypeResult !== selectedCoin.hypeResult ||
+      live.hypeGrade  !== selectedCoin.hypeGrade
+    ) {
       setSelectedCoin(live);
     }
   }, [allCoins]); // eslint-disable-line react-hooks/exhaustive-deps

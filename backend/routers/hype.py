@@ -168,15 +168,17 @@ async def hype_feed_ws(websocket: WebSocket) -> None:
             # Run hype analysis asynchronously so we don't stall the WS reader
             # Send the token immediately, then update with hype score when ready
             token_data = {
-                "mint":         event.mint,
-                "name":         event.name,
-                "symbol":       event.symbol,
-                "dev_pubkey":   event.dev_pubkey,
-                "uri":          event.uri,
-                "created_ts":   event.created_ts,
-                "source":       event.source,
-                "initial_buy":  event.initial_buy_sol,
-                "market_cap_sol": event.market_cap_sol,
+                "mint":              event.mint,
+                "name":              event.name,
+                "symbol":            event.symbol,
+                "dev_pubkey":        event.dev_pubkey,
+                "uri":               event.uri,
+                "created_ts":        event.created_ts,
+                "source":            event.source,
+                "initial_buy":       event.initial_buy_sol,
+                "market_cap_sol":    event.market_cap_sol,
+                "v_sol_in_curve":    event.v_sol_in_curve,
+                "v_tokens_in_curve": event.v_tokens_in_curve,
             }
 
             # Push token immediately (frontend can render stub)

@@ -20,11 +20,13 @@ import {
   TokenMetadata,
   fetchTokenMetadata,
   fetchSolPrice,
-  subscribeNewTokens,
+  subscribeBackendFeed,
+  subscribeTradeEvents,
 } from '../services/pumpFunService';
 import { scoreToken, coinToFeatures } from '../engine';
 import { addToReviewQueue } from '../engine/autoTrainer';
-import { analyzeHype, forwardTradeEvent } from '../services/hypcApiService';
+import { forwardTradeEvent } from '../services/hypcApiService';
+import type { HypeResult } from '../services/hypcApiService';
 
 const REFRESH_INTERVAL_S = 15; // seconds between DexScreener MC refreshes
 
@@ -136,84 +138,9 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
 
   // ── 2. WebSocket — new token + trade events ──────────────────────────────
   useEffect(() => {
-    const { cleanup, subscribeMint } = subscribeNewTokens(
-      async (token: PumpPortalNewToken) => {
-        if (enrichingRef.current.has(token.mint)) return;
-        enrichingRef.current.add(token.mint);
-
-        // Add stub immediately so the coin appears at the top of the list
-        const stub = portalTokenToCoin(token, solPriceRef.current);
-
-        // Fast risk score on arrival — used for confidence filter
-        const quickFeats = coinToFeatures(stub);
-        const quickResult = scoreToken(stub.address, quickFeats, 'fast');
-        stub.quickRiskScore = quickResult.scores.overallRiskScore;
-
-        // Queue for background outcome review after 2h (auto-training)
-        addToReviewQueue({ address: stub.address, name: stub.name, symbol: stub.symbol, mc: stub.mc });
-
-        setCoins((prev) => {
-          if (prev.some((c) => c.address === token.mint)) return prev;
-          return [stub, ...prev.slice(0, 49)];
-        });
-
-        // Subscribe to live trades for this mint
-        subscribeMintRef.current(token.mint);
-
-        // Enrich with metadata from IPFS / Arweave (image, description, socials)
-        let meta: TokenMetadata = {};
-        try {
-          meta = await fetchTokenMetadata(token.uri);
-          setCoins((prev) =>
-            prev.map((c) =>
-              c.address !== token.mint
-                ? c
-                : {
-                    ...c,
-                    image: meta.image || c.image,
-                    description: meta.description || '',
-                    twitter: meta.twitter || null,
-                    telegram: meta.telegram || null,
-                    website: meta.website || null,
-                  }
-            )
-          );
-        } catch {
-          // Non-critical — stub data is sufficient for display
-        } finally {
-          enrichingRef.current.delete(token.mint);
-        }
-
-        // Fire-and-forget hype analysis — runs regardless of metadata success
-        // (backend may be offline — no-op on failure)
-        analyzeHype({
-          mint:        token.mint,
-          name:        token.name,
-          symbol:      token.symbol,
-          description: meta.description ?? '',
-          image_url:   meta.image ?? '',
-          website:     meta.website ?? '',
-          telegram:    meta.telegram ?? '',
-          dev_pubkey:  token.traderPublicKey,
-          created_ts:  Date.now(),
-        }).then((result) => {
-          if (!result) return;
-          setCoins((prev) =>
-            prev.map((c) =>
-              c.address !== token.mint
-                ? c
-                : { ...c, hypeScore: result.hype_score, hypeGrade: result.hype_grade, hypeResult: result }
-            )
-          );
-        }).catch(() => undefined);
-      },
-      (connected) => {
-        setWsConnected(connected);
-        if (connected) {
-          setIsLoading(false);
-          setError(null);
-        }
-      },
+    // Trade-events WS (pumpportal.fun) — per-mint buy/sell for real-time price/volume.
+    // Degrades gracefully if pumpportal.fun is unreachable (e.g. IP blocked).
+    const { cleanup: tradeCleanup, subscribeMint } = subscribeTradeEvents(
       (trade: PumpPortalTradeEvent) => {
         const now = Date.now();
         const fiveMinAgo = now - 5 * 60_000;
@@ -251,19 +178,96 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
       },
     );
 
-    // Store subscribeMint so the onToken callback above can call it
+    // Store subscribeMint so the onToken callback below can call it
     subscribeMintRef.current = subscribeMint;
 
-    // Surface a timeout error if WS hasn't connected within 15 s
+    // Backend feed WS — new token events proxied through the backend.
+    // Primary source is Helius logsSubscribe; pumpportal.fun is a supplemental
+    // source on the backend side. Neither requires a direct browser connection.
+    const { cleanup: feedCleanup } = subscribeBackendFeed(
+      async (token: PumpPortalNewToken) => {
+        if (enrichingRef.current.has(token.mint)) return;
+        enrichingRef.current.add(token.mint);
+
+        // Add stub immediately so the coin appears at the top of the list
+        const stub = portalTokenToCoin(token, solPriceRef.current);
+
+        // Fast risk score on arrival — used for confidence filter
+        const quickFeats = coinToFeatures(stub);
+        const quickResult = scoreToken(stub.address, quickFeats, 'fast');
+        stub.quickRiskScore = quickResult.scores.overallRiskScore;
+
+        // Queue for background outcome review after 2h (auto-training)
+        addToReviewQueue({ address: stub.address, name: stub.name, symbol: stub.symbol, mc: stub.mc });
+
+        setCoins((prev) => {
+          if (prev.some((c) => c.address === token.mint)) return prev;
+          return [stub, ...prev.slice(0, 49)];
+        });
+
+        // Subscribe to live trades for this mint
+        subscribeMintRef.current(token.mint);
+
+        // Enrich with metadata from IPFS / Arweave (image, description, socials)
+        try {
+          const meta = await fetchTokenMetadata(token.uri);
+          setCoins((prev) =>
+            prev.map((c) =>
+              c.address !== token.mint
+                ? c
+                : {
+                    ...c,
+                    image: meta.image || c.image,
+                    description: meta.description || '',
+                    twitter: meta.twitter || null,
+                    telegram: meta.telegram || null,
+                    website: meta.website || null,
+                  }
+            )
+          );
+        } catch {
+          // Non-critical — stub data is sufficient for display
+        } finally {
+          enrichingRef.current.delete(token.mint);
+        }
+        // Hype analysis is triggered automatically by the backend when it receives
+        // the token event. The hype_scored WS message below will update the coin.
+      },
+      (connected) => {
+        setWsConnected(connected);
+        if (connected) {
+          setIsLoading(false);
+          setError(null);
+        }
+      },
+      (mint, hype) => {
+        // Backend finished hype analysis — update the coin with the scored result
+        setCoins((prev) =>
+          prev.map((c) =>
+            c.address !== mint
+              ? c
+              : {
+                  ...c,
+                  hypeScore: (hype as HypeResult).hype_score,
+                  hypeGrade: (hype as HypeResult).hype_grade,
+                  hypeResult: hype as HypeResult,
+                }
+          )
+        );
+      },
+    );
+
+    // Surface a timeout error if the backend WS hasn't connected within 15 s
     const connectTimeout = setTimeout(() => {
       setIsLoading((prev) => {
-        if (prev) setError('Could not connect to pumpportal.fun live stream. Retrying…');
+        if (prev) setError('Could not connect to backend feed. Is the backend running on port 8000?');
         return false;
       });
     }, 15_000);
 
     return () => {
-      cleanup();
+      feedCleanup();
+      tradeCleanup();
       clearTimeout(connectTimeout);
     };
   }, []);

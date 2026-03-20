@@ -57,7 +57,8 @@ export interface TokenMetadata {
 
 // ── Constants ─────────────────────────────────────────────────────────────
 
-const PUMP_PORTAL_WS = 'wss://pumpportal.fun/api/data';
+const PUMP_PORTAL_WS  = 'wss://pumpportal.fun/api/data';
+const BACKEND_WS_BASE = 'ws://localhost:8000';
 const SOL_PRICE_URL =
   'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd';
 
@@ -218,5 +219,133 @@ export function subscribeNewTokens(
       ws = null;
     },
     subscribeMint,
+  };
+}
+
+// ── Backend-proxied feed ───────────────────────────────────────────────────
+
+/**
+ * Subscribe to new token events via the backend WebSocket at /api/hype/feed.
+ * The backend proxies both Helius logsSubscribe (primary) and pumpportal.fun
+ * (supplemental) so the browser never needs a direct pumpportal.fun connection.
+ * Also receives hype_scored events when the backend finishes analysing a token.
+ */
+export function subscribeBackendFeed(
+  onToken: (token: PumpPortalNewToken) => void,
+  onConnected?: (connected: boolean) => void,
+  onHypeScored?: (mint: string, hype: unknown) => void,
+): { cleanup: () => void } {
+  let ws: WebSocket | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  function connect() {
+    ws = new WebSocket(`${BACKEND_WS_BASE}/api/hype/feed`);
+
+    ws.onopen = () => { onConnected?.(true); };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data as string);
+        if (msg.event === 'new_token' && msg.token?.mint) {
+          const t = msg.token;
+          onToken({
+            signature:             '',
+            mint:                  t.mint,
+            traderPublicKey:       t.dev_pubkey   ?? '',
+            txType:                'create',
+            initialBuy:            t.initial_buy  ?? 0,
+            bondingCurveKey:       '',
+            vTokensInBondingCurve: t.v_tokens_in_curve ?? 0,
+            vSolInBondingCurve:    t.v_sol_in_curve    ?? 0,
+            marketCapSol:          t.market_cap_sol    ?? 0,
+            name:                  t.name   ?? '',
+            symbol:                t.symbol ?? '',
+            uri:                   t.uri    ?? '',
+            pool:                  '',
+          });
+        } else if (msg.event === 'hype_scored' && msg.token?.mint && msg.hype) {
+          onHypeScored?.(msg.token.mint, msg.hype);
+        }
+        // 'ping' events are silently ignored
+      } catch {
+        // Ignore malformed frames
+      }
+    };
+
+    ws.onclose = () => {
+      onConnected?.(false);
+      if (!destroyed) reconnectTimer = setTimeout(connect, 5_000);
+    };
+
+    ws.onerror = () => { ws?.close(); };
+  }
+
+  connect();
+
+  return {
+    cleanup: () => {
+      destroyed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+      ws = null;
+    },
+  };
+}
+
+/**
+ * Subscribe to per-mint buy/sell trade events from pumpportal.fun.
+ * Used for real-time price and volume tracking only — new token discovery
+ * is handled by subscribeBackendFeed() instead.
+ * Degrades gracefully if pumpportal.fun is unreachable.
+ */
+export function subscribeTradeEvents(
+  onTrade: (trade: PumpPortalTradeEvent) => void,
+): { cleanup: () => void; subscribeMint: (mint: string) => void } {
+  let ws: WebSocket | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+  const subscribedMints = new Set<string>();
+
+  function connect() {
+    ws = new WebSocket(PUMP_PORTAL_WS);
+
+    ws.onopen = () => {
+      if (subscribedMints.size > 0) {
+        ws!.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [...subscribedMints] }));
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data as string);
+        if ((data.txType === 'buy' || data.txType === 'sell') && data.mint) {
+          onTrade(data as PumpPortalTradeEvent);
+        }
+      } catch { /* ignore */ }
+    };
+
+    ws.onclose = () => {
+      if (!destroyed) reconnectTimer = setTimeout(connect, 5_000);
+    };
+
+    ws.onerror = () => { ws?.close(); };
+  }
+
+  connect();
+
+  return {
+    cleanup: () => {
+      destroyed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+      ws = null;
+    },
+    subscribeMint: (mint: string) => {
+      subscribedMints.add(mint);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [mint] }));
+      }
+    },
   };
 }
