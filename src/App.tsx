@@ -6,6 +6,8 @@ import { HeaderWallet } from './components/HeaderWallet';
 import { RealBalancePanel } from './components/RealBalancePanel';
 import { JupiterBotPage } from './components/JupiterBotPage';
 import SniperBotPage from './components/SniperBotPage';
+import HypeScoreBadge from './components/HypeScoreBadge';
+import HypeDetailPanel from './components/HypeDetailPanel';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
 import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
@@ -69,6 +71,9 @@ export interface Coin {
   quickRiskScore?: number;  // fast score from engine, set on WS arrival
   isManualLookup?: boolean; // true when loaded via CA paste, not live feed
   fromDexFeed?: boolean;    // true when sourced from useDexScreenerFeed (not pump.fun WS)
+  // Hype Sentiment Engine
+  hypeScore?: number;       // 0-100 aggregated hype score
+  hypeGrade?: 'S' | 'A' | 'B' | 'C' | 'D';
 }
 
 interface Trade {
@@ -536,6 +541,7 @@ export function App() {
                                 R{coin.quickRiskScore}
                               </div>
                             )}
+                            <HypeScoreBadge grade={coin.hypeGrade} score={coin.hypeScore} />
                             {coin.volume5m > 0 && (
                               <div className="px-2 py-px text-[10px] bg-zinc-800 text-zinc-400 rounded font-mono">
                                 V:${coin.volume5m >= 1000 ? `${(coin.volume5m / 1000).toFixed(0)}k` : coin.volume5m.toFixed(0)}
@@ -829,6 +835,24 @@ export function App() {
                           currentPrice={selectedCoin.price}
                           currentMcap={selectedCoin.mc}
                           priceHistory={selectedCoin.priceHistory}
+                        />
+                      )}
+                      {(selectedCoin.hypeScore !== undefined || selectedCoin.hypeGrade !== undefined) && (
+                        <HypeDetailPanel
+                          result={selectedCoin.hypeScore !== undefined ? {
+                            mint:             selectedCoin.address,
+                            hype_score:       selectedCoin.hypeScore,
+                            hype_grade:       selectedCoin.hypeGrade ?? 'C',
+                            meta_score:       5,
+                            dev_score:        5,
+                            community_score:  5,
+                            velocity_score:   5,
+                            ollama_type:      '',
+                            ollama_confidence:0,
+                            flags:            [],
+                            computed_at:      0,
+                            outcome:          'unknown',
+                          } : null}
                         />
                       )}
                     </div>

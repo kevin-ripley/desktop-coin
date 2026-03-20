@@ -29,14 +29,18 @@ load_dotenv(".env.local", override=False)
 # from the project root, which is the recommended invocation.
 from .db.database import engine
 from .db import models as _models
+from .db import hype_models as _hype_models  # registers hype tables with Base
 from .services import trade_logger as _trade_logger  # registers BotTrade with Base
 from .routers import feedback, predict
 from .routers import model as model_router
 from .routers import bot as bot_router
 from .routers import sniper as sniper_router
+from .routers import hype as hype_router
 from .services.bot_keypair import load_or_generate
 from .services.bot_jupiter import _CLIENT as _jupiter_client
 from .services.bot_rpc import _RPC_CLIENT as _rpc_client
+from .services.hype_metadata import seed_rug_templates
+from .services.pump_feed import start_feed, stop_feed
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────
@@ -45,13 +49,19 @@ from .services.bot_rpc import _RPC_CLIENT as _rpc_client
 async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     """Create DB tables on startup (idempotent). Load/generate bot keypair."""
     _models.Base.metadata.create_all(bind=engine)
+    _hype_models.Base.metadata.create_all(bind=engine)
     # Ensure models/ directory exists so the trainer can write artefacts
     models_dir = os.getenv("MODEL_DIR", "./models")
     os.makedirs(models_dir, exist_ok=True)
     # Load (or generate) the bot signing keypair on startup
     load_or_generate()
+    # Seed rug template library (idempotent — skips if already seeded)
+    seed_rug_templates()
+    # Start dual token feed (Helius primary + pumpportal supplemental)
+    start_feed()
     yield
-    # Clean shutdown — close shared HTTP clients so connections drain gracefully
+    # Clean shutdown
+    stop_feed()
     await _jupiter_client.aclose()
     await _rpc_client.aclose()
 
@@ -89,6 +99,7 @@ app.include_router(predict.router,       prefix="/api", tags=["predict"])
 app.include_router(model_router.router,  prefix="/api", tags=["model"])
 app.include_router(bot_router.router)
 app.include_router(sniper_router.router)
+app.include_router(hype_router.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────

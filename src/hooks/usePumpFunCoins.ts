@@ -24,6 +24,7 @@ import {
 } from '../services/pumpFunService';
 import { scoreToken, coinToFeatures } from '../engine';
 import { addToReviewQueue } from '../engine/autoTrainer';
+import { analyzeHype, forwardTradeEvent } from '../services/hypcApiService';
 
 const REFRESH_INTERVAL_S = 15; // seconds between DexScreener MC refreshes
 
@@ -176,6 +177,29 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
                   }
             )
           );
+
+          // Fire-and-forget hype analysis (backend may be offline — no-op on failure)
+          analyzeHype({
+            mint:        token.mint,
+            name:        token.name,
+            symbol:      token.symbol,
+            description: meta.description ?? '',
+            image_url:   meta.image ?? '',
+            website:     meta.website ?? '',
+            telegram:    meta.telegram ?? '',
+            dev_pubkey:  token.traderPublicKey,
+            created_ts:  Date.now(),
+          }).then((result) => {
+            if (!result) return;
+            setCoins((prev) =>
+              prev.map((c) =>
+                c.address !== token.mint
+                  ? c
+                  : { ...c, hypeScore: result.hype_score, hypeGrade: result.hype_grade }
+              )
+            );
+          }).catch(() => undefined);
+
         } catch {
           // Non-critical — stub data is sufficient for display
         } finally {
@@ -193,6 +217,9 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
         const now = Date.now();
         const fiveMinAgo = now - 5 * 60_000;
         const solPrice = solPriceRef.current;
+
+        // Forward to backend velocity tracker (fire-and-forget)
+        forwardTradeEvent(trade.mint, trade.traderPublicKey, trade.vSolInBondingCurve, now);
 
         // Update rolling 5-minute trade buffer for this mint
         const buf = tradeBufferRef.current.get(trade.mint) ?? [];
