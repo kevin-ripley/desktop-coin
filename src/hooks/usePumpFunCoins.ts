@@ -161,8 +161,9 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
         subscribeMintRef.current(token.mint);
 
         // Enrich with metadata from IPFS / Arweave (image, description, socials)
+        let meta: TokenMetadata = {};
         try {
-          const meta: TokenMetadata = await fetchTokenMetadata(token.uri);
+          meta = await fetchTokenMetadata(token.uri);
           setCoins((prev) =>
             prev.map((c) =>
               c.address !== token.mint
@@ -177,34 +178,34 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
                   }
             )
           );
-
-          // Fire-and-forget hype analysis (backend may be offline — no-op on failure)
-          analyzeHype({
-            mint:        token.mint,
-            name:        token.name,
-            symbol:      token.symbol,
-            description: meta.description ?? '',
-            image_url:   meta.image ?? '',
-            website:     meta.website ?? '',
-            telegram:    meta.telegram ?? '',
-            dev_pubkey:  token.traderPublicKey,
-            created_ts:  Date.now(),
-          }).then((result) => {
-            if (!result) return;
-            setCoins((prev) =>
-              prev.map((c) =>
-                c.address !== token.mint
-                  ? c
-                  : { ...c, hypeScore: result.hype_score, hypeGrade: result.hype_grade, hypeResult: result }
-              )
-            );
-          }).catch(() => undefined);
-
         } catch {
           // Non-critical — stub data is sufficient for display
         } finally {
           enrichingRef.current.delete(token.mint);
         }
+
+        // Fire-and-forget hype analysis — runs regardless of metadata success
+        // (backend may be offline — no-op on failure)
+        analyzeHype({
+          mint:        token.mint,
+          name:        token.name,
+          symbol:      token.symbol,
+          description: meta.description ?? '',
+          image_url:   meta.image ?? '',
+          website:     meta.website ?? '',
+          telegram:    meta.telegram ?? '',
+          dev_pubkey:  token.traderPublicKey,
+          created_ts:  Date.now(),
+        }).then((result) => {
+          if (!result) return;
+          setCoins((prev) =>
+            prev.map((c) =>
+              c.address !== token.mint
+                ? c
+                : { ...c, hypeScore: result.hype_score, hypeGrade: result.hype_grade, hypeResult: result }
+            )
+          );
+        }).catch(() => undefined);
       },
       (connected) => {
         setWsConnected(connected);

@@ -15,6 +15,7 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..db.database import get_db
@@ -73,22 +74,36 @@ def _upsert_entry(
         .first()
     )
 
-    if existing is not None:
+    def _apply_update(target: TrainingEntry) -> None:
         for k, v in row_data.items():
             if k == "mint_address":
                 continue
-            # Never wipe features with null — preserve whatever was stored first
-            if k == "features_json" and v is None and existing.features_json is not None:
+            if k == "features_json" and v is None and target.features_json is not None:
                 continue
-            # Never downgrade a known outcome back to "unknown"
-            if k == "outcome" and v == "unknown" and existing.outcome != "unknown":
+            if k == "outcome" and v == "unknown" and target.outcome != "unknown":
                 continue
-            setattr(existing, k, v)
+            setattr(target, k, v)
+
+    if existing is not None:
+        _apply_update(existing)
         return entry.mint_address, False
     else:
         row = TrainingEntry(**row_data)
-        db.add(row)
-        return entry.mint_address, True
+        try:
+            db.add(row)
+            db.flush()   # detect UNIQUE violation before commit
+            return entry.mint_address, True
+        except IntegrityError:
+            db.rollback()
+            # Another concurrent request beat us — fetch and update instead
+            existing = (
+                db.query(TrainingEntry)
+                .filter(TrainingEntry.mint_address == entry.mint_address)
+                .first()
+            )
+            if existing:
+                _apply_update(existing)
+            return entry.mint_address, False
 
 
 # ── Routes ────────────────────────────────────────────────────────────────
