@@ -35,7 +35,7 @@ function blendWithML(base: RiskResult, ml: MLPrediction): RiskResult {
   // Blend collapse independently — do NOT recalculate from blendedRisk (that
   // was the old formula; collapse is now its own independent signal group)
   const blendedCollapse =
-    ml.rugProbability * mlWeight + base.scores.collapseRiskProbability * rulesWeight;
+    ml.collapseRiskProbability * mlWeight + base.scores.collapseRiskProbability * rulesWeight;
 
   return {
     ...base,

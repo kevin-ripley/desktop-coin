@@ -208,6 +208,16 @@ export async function enrichFeaturesFromDex(
     volumeH6usd = ((pair?.volume as { h24?: number })?.h24 ?? 0) / 4;
   }
 
+  // devExitScore: sell pressure proxy weighted by price drawdown.
+  // Formula: (1 - buyPressure) * abs(drawdown / 100), clamped 0–1.
+  // A score near 1 means heavy selling + steep price drop — consistent with insider exit.
+  // This provides real data for the DEV_EXIT_SIGNAL flag (previously the DEV_DUMPING
+  // flag was entirely dormant with no data source).
+  let devExitScore: number | null = null;
+  if (buyPressureH1 !== null && maxDrawdown1h !== null && maxDrawdown1h < 0) {
+    devExitScore = Math.min(1, (1 - buyPressureH1) * Math.abs(maxDrawdown1h / 100));
+  }
+
   return {
     ...feats,
     maxDrawdown1h,
@@ -223,5 +233,6 @@ export async function enrichFeaturesFromDex(
     buyPressureH1,
     volumeH1usd,
     volumeH6usd,
+    devExitScore,
   };
 }

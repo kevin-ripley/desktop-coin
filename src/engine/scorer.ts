@@ -68,7 +68,8 @@ export function scoreToken(
   if (feats.lpOwnedByDev === true)                  rugScore += 22;
   if (feats.devHoldPct !== null && feats.devHoldPct > 10)  rugScore += 15;
   if (feats.devHoldPct !== null && feats.devHoldPct > 20)  rugScore += 10; // extra
-  if (flags.some(f => f.code === 'PRIOR_LAUNCH_RUG'))      rugScore += 18;
+  if (flags.some(f => f.code === 'CLUSTER_CONCENTRATED'))  rugScore += 15;
+  if (flags.some(f => f.code === 'DEV_EXIT_SIGNAL'))       rugScore += 20;
   // Reduce if dev hold is verifiably low or LP is locked
   if (feats.devHoldPct !== null && feats.devHoldPct < 3)   rugScore -= 15;
   if (feats.lpLocked === true)                              rugScore -= 20;
@@ -86,6 +87,7 @@ export function scoreToken(
   if (feats.holderCount !== null && feats.holderCount < 30) collapseScore += 15;
   if (feats.maxDrawdown1h !== null && feats.maxDrawdown1h < -40)   collapseScore += 18;
   if (feats.buyPressureH1 !== null && feats.buyPressureH1 < 0.35)  collapseScore += 14;
+  if (flags.some(f => f.code === 'HIGH_LAUNCH_VELOCITY'))          collapseScore += 12;
   // Reduce on positive signals
   if (feats.isGraduated)                                   collapseScore -= 15;
   if (feats.holderCount !== null && feats.holderCount > 300) collapseScore -= 12;
@@ -210,5 +212,11 @@ export function coinToFeatures(coin: Coin): EngineFeatures {
     buyPressureH1:  null,
     volumeH1usd:    null,
     volumeH6usd:    null,
+
+    // Research-derived signals — populated during enrichment
+    // launchVelocityScore: MC/min during first 30 min (computed here from existing data)
+    clusterConcentration: null,
+    launchVelocityScore: coin.age > 0 && coin.age < 30 ? coin.mc / coin.age : null,
+    devExitScore: null,
   };
 }

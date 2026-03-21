@@ -56,7 +56,7 @@ export const TestTransactionButton: React.FC = () => {
 
       const transaction = new Transaction().add(ix);
 
-      const { blockhash, lastValidBlockHeight } =
+      const { blockhash, lastValidBlockHeight: _lastValidBlockHeight } =
         await connection.getLatestBlockhash('confirmed');
       transaction.recentBlockhash = blockhash;
       transaction.feePayer = publicKey;

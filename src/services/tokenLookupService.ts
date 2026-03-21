@@ -126,7 +126,7 @@ export function buildPriceHistoryFromChanges(
 
   // ── 3. Remove near-duplicate adjacent points (flat price = no new info) ─
   return result.filter((pt, i) =>
-    i === 0 || Math.abs(pt.price - result[i - 1].price) / result[i - 1].price > 0.0001
+    i === 0 || result[i - 1].price === 0 || Math.abs(pt.price - result[i - 1].price) / result[i - 1].price > 0.0001
   );
 }
 

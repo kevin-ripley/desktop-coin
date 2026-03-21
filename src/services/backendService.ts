@@ -79,14 +79,15 @@ function featuresToSnake(f: EngineFeatures): Record<string, unknown> {
 // ── Public API ─────────────────────────────────────────────────────────────
 
 export interface MLPrediction {
-  mintAddress:          string;
-  rugProbability:       number;  // 0–1
-  sustainabilityScore:  number;  // 0–1
-  overallRiskScore:     number;  // 0–100
-  modelVersion:         string;
-  confidence:           number;  // 0–1
-  trainingSamples:      number;
-  featureImportance?:   Record<string, number>;
+  mintAddress:              string;
+  rugProbability:           number;  // 0–1
+  collapseRiskProbability:  number;  // 0–1
+  sustainabilityScore:      number;  // 0–1
+  overallRiskScore:         number;  // 0–100
+  modelVersion:             string;
+  confidence:               number;  // 0–1
+  trainingSamples:          number;
+  featureImportance?:       Record<string, number>;
 }
 
 export interface BackendModelStatus {
@@ -207,14 +208,15 @@ export async function getMLPrediction(
     const data = await res.json();
     onMlSuccess();
     return {
-      mintAddress:         data.mint_address,
-      rugProbability:      data.rug_probability,
-      sustainabilityScore: data.sustainability_score,
-      overallRiskScore:    data.overall_risk_score,
-      modelVersion:        data.model_version,
-      confidence:          data.confidence,
-      trainingSamples:     data.training_samples,
-      featureImportance:   data.feature_importance ?? undefined,
+      mintAddress:             data.mint_address,
+      rugProbability:          data.rug_probability,
+      collapseRiskProbability: data.collapse_probability ?? data.rug_probability,
+      sustainabilityScore:     data.sustainability_score,
+      overallRiskScore:        data.overall_risk_score,
+      modelVersion:            data.model_version,
+      confidence:              data.confidence,
+      trainingSamples:         data.training_samples,
+      featureImportance:       data.feature_importance ?? undefined,
     };
   } catch {
     return null;

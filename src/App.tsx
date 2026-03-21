@@ -9,6 +9,7 @@ import SniperBotPage from './components/SniperBotPage';
 import HypeScoreBadge from './components/HypeScoreBadge';
 import HypeDetailPanel from './components/HypeDetailPanel';
 import type { HypeResult } from './services/hypcApiService';
+import { getHypeScore, analyzeHype } from './services/hypcApiService';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
 import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
@@ -20,6 +21,16 @@ import { lookupTokenByMint } from './services/tokenLookupService';
 import { checkMacroEMAStructure } from './engine/technicals';
 import { processReviewQueue, getQueueStats } from './engine/autoTrainer';
 import type { AutoTrainResult } from './engine/autoTrainer';
+import {
+  loadResearchConfig,
+  saveResearchConfig,
+  clearResearchConfig,
+  extractThresholdsFromExperiment,
+  THRESHOLD_DEFAULTS,
+  EXPERIMENT_FIELD_MAP,
+  type ResearchConfig,
+  type ExperimentSummary,
+} from './engine/researchConfig';
 import {
   checkBackendHealth,
   syncFeedbackToBackend,
@@ -131,6 +142,11 @@ export function App() {
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [backendStatus, setBackendStatus] = useState<BackendModelStatus | null>(null);
   const [mlTraining, setMlTraining] = useState(false);
+  const [researchConfig, setResearchConfig] = useState<ResearchConfig | null>(() => loadResearchConfig());
+  const [researchInput, setResearchInput] = useState('');
+  const [researchPreview, setResearchPreview] = useState<{ key: string; from: number; to: number }[] | null>(null);
+  const [researchMeta, setResearchMeta] = useState<ExperimentSummary | null>(null);
+  const [researchError, setResearchError] = useState<string | null>(null);
   const [importedTrades, setImportedTrades] = useState<ImportedTrade[]>(() => loadImportedTrades());
   const [showImportModal, setShowImportModal] = useState(false);
   const walletContext = useWallet();
@@ -172,14 +188,50 @@ export function App() {
     if (!live) return;
     // Only update if something meaningful changed to avoid re-triggering analysis
     if (
-      live.price      !== selectedCoin.price      ||
-      live.mc         !== selectedCoin.mc         ||
-      live.hypeResult !== selectedCoin.hypeResult ||
-      live.hypeGrade  !== selectedCoin.hypeGrade
+      live.price !== selectedCoin.price ||
+      live.mc    !== selectedCoin.mc    ||
+      (live.hypeResult && live.hypeResult !== selectedCoin.hypeResult)
     ) {
-      setSelectedCoin(live);
+      // Preserve hypeResult/grade fetched by the fallback effect if live coin
+      // doesn't have it yet (avoids wiping a freshly-fetched result on price ticks)
+      setSelectedCoin({
+        ...live,
+        hypeResult: live.hypeResult ?? selectedCoin.hypeResult,
+        hypeScore:  live.hypeScore  ?? selectedCoin.hypeScore,
+        hypeGrade:  live.hypeGrade  ?? selectedCoin.hypeGrade,
+      });
     }
   }, [allCoins]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Hype panel fallback: if the selected coin has no hypeResult yet (e.g. CA paste,
+  // or backend missed the WS event), fetch or trigger analysis now.
+  useEffect(() => {
+    if (!selectedCoin || selectedCoin.hypeResult) return;
+    let cancelled = false;
+    (async () => {
+      // 1. Try cached score first (instant)
+      const cached = await getHypeScore(selectedCoin.address);
+      if (!cancelled && cached) {
+        setSelectedCoin(prev => prev ? { ...prev, hypeScore: cached.hype_score, hypeGrade: cached.hype_grade, hypeResult: cached } : prev);
+        return;
+      }
+      // 2. Trigger full analysis if not cached
+      const result = await analyzeHype({
+        mint:        selectedCoin.address,
+        name:        selectedCoin.name,
+        symbol:      selectedCoin.symbol,
+        description: selectedCoin.description || '',
+        image_url:   selectedCoin.image || '',
+        website:     selectedCoin.website || undefined,
+        telegram:    selectedCoin.telegram || undefined,
+        created_ts:  selectedCoin.createdTimestamp,
+      });
+      if (!cancelled && result) {
+        setSelectedCoin(prev => prev ? { ...prev, hypeScore: result.hype_score, hypeGrade: result.hype_grade, hypeResult: result } : prev);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [selectedCoin?.address]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Autonomous paper-trading bot engine — now sees pump.fun + DexScreener coins
   // Pass wallet for Stage 3 live execution (no-ops in paper mode)
@@ -191,13 +243,15 @@ export function App() {
   // Engine stats for AI Lab tab
   const engineStats = getFeedbackStats();
 
-  // HIGH CONFIDENCE filter — all 4 gates must pass (or be unknown → pass through):
+  // HIGH CONFIDENCE filter — all 5 gates must pass (or be unknown → pass through):
   //   1. MC >= $18,000
   //   2. Risk score < 60 (or unscored)
   //   3. Macro EMA bullish: EMA 25 > EMA 75 with positive slope (or < 10 price points → pass)
   //   4. Dev hold ≤ 30% (or not yet loaded → pass)
+  //   5. Volume 5m >= $60,000 (coins with no live volume data pass through)
   const RISK_FILTER_THRESHOLD = 60;
   const MIN_MC_HIGH_CONFIDENCE = 18_000;
+  const MIN_VOL5M_HIGH_CONFIDENCE = 60_000;
   const displayedCoins = showAllCoins
     ? allCoins
     : allCoins.filter(coin => {
@@ -210,6 +264,8 @@ export function App() {
         if (macroOk === false) return false;
         // Gate 4: dev hold — exclude only when known and > 30%
         if (coin.devHold !== -1 && coin.devHold > 30) return false;
+        // Gate 5: 5m volume — exclude only when data is available and below threshold
+        if (coin.volume5m > 0 && coin.volume5m < MIN_VOL5M_HIGH_CONFIDENCE) return false;
         return true;
       });
 
@@ -584,6 +640,13 @@ export function App() {
                         <div className="text-right w-20">
                           <div className="text-xs text-zinc-400">HOLDERS</div>
                           <div>{coin.holders}</div>
+                        </div>
+
+                        <div className="text-right w-16">
+                          <div className="text-xs text-zinc-400">DEV</div>
+                          <div className={coin.devHold === -1 ? 'text-zinc-600' : coin.devHold > 25 ? 'text-red-400' : coin.devHold > 10 ? 'text-amber-400' : 'text-emerald-400'}>
+                            {coin.devHold === -1 ? '—' : `${coin.devHold.toFixed(0)}%`}
+                          </div>
                         </div>
 
                         <button
@@ -1374,6 +1437,179 @@ export function App() {
                       <div className="text-2xl font-semibold text-white">{coins.length}</div>
                       <div className="text-xs text-zinc-500 mt-0.5">Live this session</div>
                     </div>
+                  </div>
+                </div>
+
+                {/* Research Import */}
+                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mt-6">
+                  <div className="flex items-center justify-between mb-1">
+                    <div className="text-xs uppercase tracking-widest text-zinc-500">Research Import</div>
+                    {researchConfig && (
+                      <button
+                        onClick={() => {
+                          clearResearchConfig();
+                          setResearchConfig(null);
+                          setResearchPreview(null);
+                          setResearchInput('');
+                        }}
+                        className="text-xs text-zinc-600 hover:text-zinc-400 transition"
+                      >
+                        Reset to defaults
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-500 mb-3">
+                    Paste your AI agent's JSON output. Accepts flat threshold objects or experiment result arrays.
+                  </p>
+
+                  {researchConfig && (
+                    <div className="mb-3 px-4 py-2.5 bg-emerald-950 border border-emerald-800 rounded-2xl text-xs text-emerald-400 flex items-center justify-between">
+                      <span>Active: <span className="font-mono">{researchConfig.version}</span> — applied {new Date(researchConfig.importedAt).toLocaleDateString()}</span>
+                    </div>
+                  )}
+
+                  <textarea
+                    value={researchInput}
+                    onChange={e => {
+                      setResearchInput(e.target.value);
+                      setResearchPreview(null);
+                      setResearchMeta(null);
+                      setResearchError(null);
+                    }}
+                    placeholder={'Paste agent JSON here — flat object or experiment results array:\n[{ "experiment": "gradient_boosting_launch_velocity", "launch_velocity_p99": 84254033932.7, ... }]'}
+                    className="w-full h-32 bg-zinc-800 border border-zinc-700 rounded-2xl px-4 py-3 text-xs font-mono text-zinc-300 placeholder-zinc-600 resize-none focus:outline-none focus:border-zinc-500"
+                  />
+
+                  {researchError && (
+                    <div className="mt-2 text-xs text-red-400">{researchError}</div>
+                  )}
+
+                  {/* Experiment summary block */}
+                  {researchMeta && (
+                    <div className="mt-3 bg-zinc-800 rounded-2xl p-4 space-y-2">
+                      <div className="text-[10px] uppercase tracking-widest text-zinc-500 mb-2">Experiment Summary</div>
+                      <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs">
+                        <div className="text-zinc-500">Experiment</div>
+                        <div className="text-zinc-300 font-mono truncate">{researchMeta.experimentName}</div>
+                        <div className="text-zinc-500">Dataset size</div>
+                        <div className="text-zinc-300 font-mono">{researchMeta.datasetSize.toLocaleString()} rows</div>
+                        <div className="text-zinc-500">Entries in file</div>
+                        <div className="text-zinc-300 font-mono">{researchMeta.totalEntries}</div>
+                        {researchMeta.valPrecision !== null && (
+                          <>
+                            <div className="text-zinc-500">Val precision</div>
+                            <div className="text-emerald-400 font-mono">{(researchMeta.valPrecision * 100).toFixed(1)}%</div>
+                          </>
+                        )}
+                        {researchMeta.profitFactor !== null && (
+                          <>
+                            <div className="text-zinc-500">Profit factor</div>
+                            <div className="text-emerald-400 font-mono">{researchMeta.profitFactor.toFixed(2)}×</div>
+                          </>
+                        )}
+                        {researchMeta.rugRate !== null && (
+                          <>
+                            <div className="text-zinc-500">Rug rate</div>
+                            <div className="text-amber-400 font-mono">{(researchMeta.rugRate * 100).toFixed(1)}%</div>
+                          </>
+                        )}
+                        {researchMeta.selectedTimestamp && (
+                          <>
+                            <div className="text-zinc-500">Best run</div>
+                            <div className="text-zinc-400 font-mono">{researchMeta.selectedTimestamp.slice(0, 10)}</div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Threshold diff preview */}
+                  {researchPreview && researchPreview.length > 0 && (
+                    <div className="mt-3 space-y-1.5">
+                      <div className="text-[10px] uppercase tracking-widest text-zinc-500 mb-1">Threshold Changes</div>
+                      {researchPreview.map(({ key, from, to }) => {
+                        const bigDiff = from > 0 && Math.abs(to / from) > 1000;
+                        return (
+                          <div key={key}>
+                            <div className="flex items-center justify-between text-xs bg-zinc-800 rounded-xl px-3 py-2">
+                              <span className="text-zinc-400 font-mono">{key.replace(/_/g, ' ')}</span>
+                              <span className="font-mono">
+                                <span className="text-zinc-500">{from.toLocaleString()}</span>
+                                <span className="text-zinc-600 mx-2">→</span>
+                                <span className="text-amber-400">{to.toLocaleString()}</span>
+                              </span>
+                            </div>
+                            {bigDiff && (
+                              <div className="mt-1 px-3 py-1.5 bg-amber-950 border border-amber-800 rounded-xl text-[10px] text-amber-400">
+                                ⚠ This value is {Math.round(to / from).toLocaleString()}× larger than the default. Verify units match the app's $USD/min formula before applying.
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {researchPreview && researchPreview.length === 0 && (
+                    <div className="mt-2 text-xs text-zinc-500">
+                      No threshold keys extracted. Supported fields: {Object.keys(THRESHOLD_DEFAULTS).join(', ')}. Mapped experiment fields: {Object.keys(EXPERIMENT_FIELD_MAP).join(', ')}.
+                    </div>
+                  )}
+
+                  <div className="flex gap-2 mt-3">
+                    <button
+                      onClick={() => {
+                        setResearchError(null);
+                        try {
+                          const parsed = JSON.parse(researchInput.trim());
+                          if (parsed === null || typeof parsed !== 'object') {
+                            setResearchError('Invalid JSON — expected an object or array.');
+                            return;
+                          }
+                          const { thresholds, meta } = extractThresholdsFromExperiment(parsed);
+                          const preview = Object.entries(thresholds).map(([key, to]) => ({
+                            key,
+                            from: researchConfig?.raw[key] ?? THRESHOLD_DEFAULTS[key] ?? 0,
+                            to,
+                          }));
+                          setResearchMeta(meta);
+                          setResearchPreview(preview);
+                        } catch {
+                          setResearchError('Invalid JSON — check for missing commas or quotes.');
+                        }
+                      }}
+                      disabled={!researchInput.trim()}
+                      className="px-4 py-2 bg-zinc-700 hover:bg-zinc-600 disabled:bg-zinc-800 disabled:text-zinc-600 rounded-xl text-xs font-medium transition"
+                    >
+                      Preview Changes
+                    </button>
+                    <button
+                      onClick={() => {
+                        setResearchError(null);
+                        try {
+                          const parsed = JSON.parse(researchInput.trim());
+                          if (parsed === null || typeof parsed !== 'object') {
+                            setResearchError('Invalid JSON — expected an object or array.');
+                            return;
+                          }
+                          const { thresholds, meta } = extractThresholdsFromExperiment(parsed);
+                          const version = meta?.experimentName
+                            ? `${meta.experimentName}-${new Date().toISOString().slice(0, 10)}`
+                            : `imported-${new Date().toISOString().slice(0, 10)}`;
+                          saveResearchConfig(thresholds, version);
+                          setResearchConfig(loadResearchConfig());
+                          setResearchPreview(null);
+                          setResearchMeta(null);
+                          setResearchInput('');
+                        } catch {
+                          setResearchError('Invalid JSON — check for missing commas or quotes.');
+                        }
+                      }}
+                      disabled={!researchInput.trim()}
+                      className="px-4 py-2 bg-amber-700 hover:bg-amber-600 disabled:bg-zinc-800 disabled:text-zinc-600 rounded-xl text-xs font-medium transition"
+                    >
+                      Apply &amp; Save
+                    </button>
                   </div>
                 </div>
 

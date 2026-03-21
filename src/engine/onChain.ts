@@ -52,20 +52,30 @@ export async function enrichFeaturesOnChain(
 
     // Dev wallet clustering: get early buyer wallets and sum their holdings
     let devHoldPct = singleHolderPct;
+    let clusterConcentration: number | null = null;
     try {
-      const earlyBuyers = await getEarlyBuyerWallets(mintAddress, heliusConnection);
+      // Use a 5-minute window (wider than before) to catch more shadow wallets
+      const earlyBuyers = await getEarlyBuyerWallets(mintAddress, heliusConnection, 5);
       if (earlyBuyers.size > 0 && totalSupply > 0) {
         let clusterAmount = 0;
+        let topHoldersTotal = 0;
         for (const account of accounts.slice(0, 20)) {
           const parsed = await heliusConnection.getParsedAccountInfo(new PublicKey(account.address));
           const owner = (parsed.value?.data as any)?.parsed?.info?.owner as string | undefined;
+          const amt = Number(account.amount);
+          topHoldersTotal += amt;
           if (owner && earlyBuyers.has(owner)) {
-            clusterAmount += Number(account.amount);
+            clusterAmount += amt;
           }
         }
         const clusterPct = (clusterAmount / totalSupply) * 100;
-        // Use the higher of single-holder proxy or cluster total
-        devHoldPct = Math.max(singleHolderPct ?? 0, clusterPct) || singleHolderPct;
+        // devHoldPct: higher of single-holder proxy or cluster total (existing logic)
+        devHoldPct = Math.max(singleHolderPct ?? 0, clusterPct);
+        // clusterConcentration: ratio of cluster holdings vs total supply held by top-20
+        // This is a separate signal — how dominant the coordinated group is within top holders
+        if (topHoldersTotal > 0) {
+          clusterConcentration = clusterAmount / topHoldersTotal;
+        }
       }
     } catch {
       // Fall back to single-holder proxy — non-critical
@@ -93,6 +103,7 @@ export async function enrichFeaturesOnChain(
       holderCount,
       lpLocked,
       lpOwnedByDev,
+      clusterConcentration,
     };
   } catch {
     // Return original features if RPC fails — non-critical
@@ -101,12 +112,14 @@ export async function enrichFeaturesOnChain(
 }
 
 /**
- * Collect the wallets that were the fee-payers for the first 3 minutes of
+ * Collect the wallets that were the fee-payers for the first N minutes of
  * transactions on this token mint. These are likely insider / dev wallets.
+ * windowMinutes defaults to 3 (original behavior); pass 5 for shadow wallet detection.
  */
 async function getEarlyBuyerWallets(
   mintAddress: string,
   connection: Connection,
+  windowMinutes = 3,
 ): Promise<Set<string>> {
   try {
     const mint = new PublicKey(mintAddress);
@@ -114,7 +127,7 @@ async function getEarlyBuyerWallets(
     if (sigs.length === 0) return new Set();
 
     const firstSigTime = sigs[sigs.length - 1].blockTime ?? 0;
-    const cutoff = firstSigTime + 3 * 60; // first 3 minutes
+    const cutoff = firstSigTime + windowMinutes * 60;
 
     const earlyBuyers = new Set<string>();
     for (const sig of sigs) {

@@ -322,7 +322,62 @@ export async function fetchWalletTrades(walletAddress: string): Promise<Imported
     }
   }
 
-  return matchAndComputePnl(raw);
+  const matched = matchAndComputePnl(raw);
+  await resolveTokenNames(matched);
+  return matched;
+}
+
+// ── Token name resolution via DexScreener ────────────────────────────────
+
+const DEXSCREENER_TOKENS = 'https://api.dexscreener.com/latest/dex/tokens/';
+
+/**
+ * Resolve mint addresses to symbol/name via DexScreener.
+ * Only looks up mints that still have the placeholder '???' symbol.
+ * Results are applied in-place to keep the function transparent to callers.
+ */
+async function resolveTokenNames(trades: ImportedTrade[]): Promise<void> {
+  // Collect unique unresolved mints
+  const mints = [...new Set(
+    trades
+      .filter(t => t.tokenSymbol === '???' && t.mintAddress.length > 20)
+      .map(t => t.mintAddress),
+  )];
+  if (mints.length === 0) return;
+
+  const nameMap = new Map<string, { name: string; symbol: string }>();
+
+  // DexScreener allows up to 30 comma-joined mints per request
+  const CHUNK = 30;
+  for (let i = 0; i < mints.length; i += CHUNK) {
+    const chunk = mints.slice(i, i + CHUNK);
+    try {
+      const res = await fetch(`${DEXSCREENER_TOKENS}${chunk.join(',')}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const pairs: { baseToken: { address: string; name: string; symbol: string } }[] =
+        data.pairs ?? [];
+      for (const pair of pairs) {
+        const addr = pair.baseToken.address;
+        if (!nameMap.has(addr)) {
+          nameMap.set(addr, { name: pair.baseToken.name, symbol: pair.baseToken.symbol });
+        }
+      }
+    } catch {
+      // Non-fatal — trades keep placeholder names
+    }
+  }
+
+  // Apply resolved names to all matching trades
+  for (const trade of trades) {
+    const resolved = nameMap.get(trade.mintAddress);
+    if (resolved) {
+      trade.tokenName   = resolved.name;
+      trade.tokenSymbol = resolved.symbol;
+    }
+  }
 }
 
 // ── Match buys with sells → compute P&L ──────────────────────────────────

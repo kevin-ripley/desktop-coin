@@ -1,4 +1,5 @@
 import type { EngineFeatures, RiskFlag } from './types';
+import { getThreshold } from './researchConfig';
 
 export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
   const flags: RiskFlag[] = [];
@@ -172,6 +173,49 @@ export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
       label: 'Same symbol launched before',
       severity: 'low',
       details: `A prior token with this symbol reached ~$${(feats.priorLaunchMaxMcap / 1000).toFixed(0)}k. This name has been used before — do additional research on the team's history.`,
+    });
+  }
+
+  // ── Research-derived signals (from AI agent output) ──────────────────────
+
+  // Cluster Concentration: shadow wallets controlling a disproportionate share of supply.
+  // Distinct from devHoldPct — catches coordinated wallets that aren't obviously the dev.
+  const clusterThreshold = getThreshold('cluster_concentration_threshold', 0.35);
+  if (feats.clusterConcentration !== null && feats.clusterConcentration > clusterThreshold) {
+    flags.push({
+      code: 'CLUSTER_CONCENTRATED',
+      label: 'Shadow wallet cluster detected',
+      severity: 'high',
+      details: `${(feats.clusterConcentration * 100).toFixed(1)}% of supply is held by a coordinated early-buyer cluster — coordinated dump risk beyond just the dev wallet.`,
+    });
+  }
+
+  // Launch Velocity: unusually fast MC growth per unique wallet during bonding curve.
+  // High velocity = sniper/shill pump, not organic demand.
+  const velocityThreshold = getThreshold('launch_velocity_threshold', 1400);
+  if (feats.launchVelocityScore !== null && feats.launchVelocityScore > velocityThreshold) {
+    flags.push({
+      code: 'HIGH_LAUNCH_VELOCITY',
+      label: 'Abnormally fast bonding curve velocity',
+      severity: 'medium',
+      details: `Market cap grew at ~$${Math.round(feats.launchVelocityScore).toLocaleString()}/min in early launch — suggests coordinated sniping, not organic accumulation.`,
+    });
+  }
+
+  // Dev Exit Signal: sell pressure weighted by price drawdown.
+  // Wakes up the dormant DEV_DUMPING flag using DexScreener buy/sell data as proxy.
+  const devExitThreshold = getThreshold('dev_exit_threshold', 0.7);
+  if (
+    feats.devExitScore !== null &&
+    feats.devExitScore > devExitThreshold &&
+    feats.maxDrawdown1h !== null &&
+    feats.maxDrawdown1h < -20
+  ) {
+    flags.push({
+      code: 'DEV_EXIT_SIGNAL',
+      label: 'Insider exit pattern detected',
+      severity: 'high',
+      details: `High sell pressure (exit score ${(feats.devExitScore * 100).toFixed(0)}%) combined with ${feats.maxDrawdown1h.toFixed(1)}% drawdown — consistent with coordinated insider exit.`,
     });
   }
 

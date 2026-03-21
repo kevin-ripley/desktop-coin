@@ -69,6 +69,11 @@ export interface EngineFeatures {
   buyPressureH1:  number | null;  // buys / (buys + sells) in h1 window, 0–1
   volumeH1usd:    number | null;  // USD trading volume in the last 1 hour
   volumeH6usd:    number | null;  // USD trading volume in the last 6 hours (estimated)
+
+  // Research-derived signals (from AI agent output)
+  clusterConcentration: number | null;  // 0–1 ratio: shadow cluster holdings / top holders total
+  launchVelocityScore:  number | null;  // MC gained per minute in first 30 min ($USD/min)
+  devExitScore:         number | null;  // 0–1 sell pressure proxy weighted by drawdown
 }
 
 // ── Engine output ─────────────────────────────────────────────────────────

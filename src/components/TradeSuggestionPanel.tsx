@@ -160,7 +160,6 @@ function TechGrid({ ind }: { ind: TechnicalIndicators }) {
 export function TradeSuggestionPanel({
   result, features, currentPrice, currentMcap, priceHistory,
 }: Props) {
-  if (result.scores.overallRiskScore >= 55) return null;
   if (result.scores.confidenceScore < 30) return null;
 
   const mcap = currentMcap > 0 ? currentMcap : 0;

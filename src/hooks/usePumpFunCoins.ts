@@ -17,7 +17,6 @@ import type { Coin } from '../App';
 import {
   PumpPortalNewToken,
   PumpPortalTradeEvent,
-  TokenMetadata,
   fetchTokenMetadata,
   fetchSolPrice,
   subscribeBackendFeed,
