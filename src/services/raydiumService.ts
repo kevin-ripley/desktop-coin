@@ -52,12 +52,16 @@ export async function checkLpLock(
     const totalSupply = Number(supplyInfo.value.amount);
     if (totalSupply === 0) return { lpLocked: null, lpOwnedByDev: null, lpMint: lpMintStr };
 
-    // Check each large holder's owner
+    // Check each large holder's owner — fetch all in parallel
     let lockedAmount = 0;
     let devAmount = 0;
-
-    for (const account of largestAccounts.value.slice(0, 10)) {
-      const parsedInfo = await connection.getParsedAccountInfo(new PublicKey(account.address));
+    const top10 = largestAccounts.value.slice(0, 10);
+    const parsedHolders = await Promise.all(
+      top10.map(a => connection.getParsedAccountInfo(new PublicKey(a.address))),
+    );
+    for (let i = 0; i < top10.length; i++) {
+      const account    = top10[i];
+      const parsedInfo = parsedHolders[i];
       const owner = (parsedInfo.value?.data as any)?.parsed?.info?.owner as string | undefined;
       if (!owner) continue;
       const amount = Number(account.amount);

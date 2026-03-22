@@ -16,7 +16,15 @@
       "Bash(python -c \"import ast; ast.parse\\(open\\(''backend/services/bot_service.py'', encoding=''utf-8''\\).read\\(\\)\\); ast.parse\\(open\\(''backend/services/bot_rpc.py'', encoding=''utf-8''\\).read\\(\\)\\); print\\(''OK''\\)\")",
       "Read(//c/Users/riple/.claude/projects/c--Users-riple-Documents-DesktopCoin-desktop-coin/memory/**)",
       "Bash(python -c \":*)",
-      "Bash(python -c \"import h2; print\\(''h2 available''\\)\")"
+      "Bash(python -c \"import h2; print\\(''h2 available''\\)\")",
+      "Bash(git checkout:*)",
+      "Bash(python -m pytest backend/tests/test_sniper.py -v --tb=short)",
+      "Bash(python -c \"import backend.main; print\\(''Backend imports OK''\\)\")",
+      "Bash(python -m pytest backend/tests/test_sniper.py -q)",
+      "Bash(pip install:*)",
+      "Bash(python -m pytest backend/tests/test_hype_service.py -v)",
+      "Bash(python -c \"from backend.routers.hype import router; print\\(''hype router OK''\\)\")",
+      "Bash(python -c \"from backend.main import app; print\\(''main app OK''\\)\")"
     ],
     "defaultMode": "bypassPermissions",
     "additionalDirectories": [

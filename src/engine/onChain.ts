@@ -59,8 +59,14 @@ export async function enrichFeaturesOnChain(
       if (earlyBuyers.size > 0 && totalSupply > 0) {
         let clusterAmount = 0;
         let topHoldersTotal = 0;
-        for (const account of accounts.slice(0, 20)) {
-          const parsed = await heliusConnection.getParsedAccountInfo(new PublicKey(account.address));
+        const top20 = accounts.slice(0, 20);
+        // Fetch all 20 accounts in parallel instead of sequential awaits
+        const parsedAccounts = await Promise.all(
+          top20.map(a => heliusConnection.getParsedAccountInfo(new PublicKey(a.address))),
+        );
+        for (let i = 0; i < top20.length; i++) {
+          const account = top20[i];
+          const parsed  = parsedAccounts[i];
           const owner = (parsed.value?.data as any)?.parsed?.info?.owner as string | undefined;
           const amt = Number(account.amount);
           topHoldersTotal += amt;

@@ -566,22 +566,21 @@ class TestPositionManagement:
     def test_stop_loss_triggers(self):
         """
         Simulate a position where price drops below stop-loss.
-        We patch _fetch_dex_price via monkeypatch to avoid live network calls.
+        We patch _fetch_dex_prices_batch at the module level to avoid live network calls.
         """
         pos = self._inject_position(entry_price=0.000025)
         exit_price = 0.000025 * (1 - 0.16)  # -16% → below 15% stop
 
-        # Mock the price fetch directly
-        async def mock_fetch(mint):
-            return {"price_usd": exit_price, "mc_usd": 15_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000}
+        async def mock_batch(mints):
+            return {m: {"price_usd": exit_price, "mc_usd": 15_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000} for m in mints}
 
-        original = svc._fetch_dex_price
-        svc._fetch_dex_price = mock_fetch
+        original = svc._fetch_dex_prices_batch
+        svc._fetch_dex_prices_batch = mock_batch
 
         cfg = _make_config()
         asyncio.get_event_loop().run_until_complete(svc._manage_positions(cfg))
 
-        svc._fetch_dex_price = original
+        svc._fetch_dex_prices_batch = original
 
         # Position should be closed
         assert len(svc._state.open_positions) == 0
@@ -596,16 +595,16 @@ class TestPositionManagement:
         pos = self._inject_position(entry_price=0.000025)
         exit_price = 0.000025 * 1.55  # +55% → above 50% TP
 
-        async def mock_fetch(mint):
-            return {"price_usd": exit_price, "mc_usd": 40_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000}
+        async def mock_batch(mints):
+            return {m: {"price_usd": exit_price, "mc_usd": 40_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000} for m in mints}
 
-        original = svc._fetch_dex_price
-        svc._fetch_dex_price = mock_fetch
+        original = svc._fetch_dex_prices_batch
+        svc._fetch_dex_prices_batch = mock_batch
 
         cfg = _make_config()
         asyncio.get_event_loop().run_until_complete(svc._manage_positions(cfg))
 
-        svc._fetch_dex_price = original
+        svc._fetch_dex_prices_batch = original
 
         # Position should still be open (moonbag)
         assert len(svc._state.open_positions) == 1
@@ -625,16 +624,16 @@ class TestPositionManagement:
         pos.moonbag_tokens  = pos.tokens_held
         current_price       = 0.000045 * (1 - 0.11)  # -11% from peak → triggers trail
 
-        async def mock_fetch(mint):
-            return {"price_usd": current_price, "mc_usd": 35_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000}
+        async def mock_batch(mints):
+            return {m: {"price_usd": current_price, "mc_usd": 35_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000} for m in mints}
 
-        original = svc._fetch_dex_price
-        svc._fetch_dex_price = mock_fetch
+        original = svc._fetch_dex_prices_batch
+        svc._fetch_dex_prices_batch = mock_batch
 
         cfg = _make_config()
         asyncio.get_event_loop().run_until_complete(svc._manage_positions(cfg))
 
-        svc._fetch_dex_price = original
+        svc._fetch_dex_prices_batch = original
 
         # Moonbag position should be closed
         assert len(svc._state.open_positions) == 0
@@ -646,16 +645,16 @@ class TestPositionManagement:
         pos = self._inject_position(entry_price=0.000025)
         pos.entry_ts = old_ts
 
-        async def mock_fetch(mint):
-            return {"price_usd": 0.000025, "mc_usd": 25_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000}
+        async def mock_batch(mints):
+            return {m: {"price_usd": 0.000025, "mc_usd": 25_000, "liquidity_usd": 8_000, "volume_h1_usd": 2_000} for m in mints}
 
-        original = svc._fetch_dex_price
-        svc._fetch_dex_price = mock_fetch
+        original = svc._fetch_dex_prices_batch
+        svc._fetch_dex_prices_batch = mock_batch
 
         cfg = _make_config()
         asyncio.get_event_loop().run_until_complete(svc._manage_positions(cfg))
 
-        svc._fetch_dex_price = original
+        svc._fetch_dex_prices_batch = original
 
         assert len(svc._state.open_positions) == 0
         assert svc._state.closed_trades[-1].exit_reason == "timeout"
@@ -666,16 +665,16 @@ class TestPositionManagement:
         pos = self._inject_position(entry_price=0.000025, strategy="pregrad")
         pos.entry_ts = old_ts
 
-        async def mock_fetch(mint):
-            return {"price_usd": 0.000025, "mc_usd": 60_000, "liquidity_usd": 20_000, "volume_h1_usd": 5_000}
+        async def mock_batch(mints):
+            return {m: {"price_usd": 0.000025, "mc_usd": 60_000, "liquidity_usd": 20_000, "volume_h1_usd": 5_000} for m in mints}
 
-        original = svc._fetch_dex_price
-        svc._fetch_dex_price = mock_fetch
+        original = svc._fetch_dex_prices_batch
+        svc._fetch_dex_prices_batch = mock_batch
 
         cfg = _make_config()
         asyncio.get_event_loop().run_until_complete(svc._manage_positions(cfg))
 
-        svc._fetch_dex_price = original
+        svc._fetch_dex_prices_batch = original
 
         assert len(svc._state.open_positions) == 0
         assert svc._state.closed_trades[-1].exit_reason == "timeout"

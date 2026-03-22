@@ -36,6 +36,8 @@ from .routers import model as model_router
 from .routers import bot as bot_router
 from .routers import sniper as sniper_router
 from .routers import hype as hype_router
+from .routers import strategy_lab as strategy_lab_router
+from .services import rug_gate_service
 from .services.bot_keypair import load_or_generate
 from .services.bot_jupiter import _CLIENT as _jupiter_client
 from .services.bot_rpc import _RPC_CLIENT as _rpc_client
@@ -57,6 +59,8 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     load_or_generate()
     # Seed rug template library (idempotent — skips if already seeded)
     seed_rug_templates()
+    # Try to load the GradientBoosting rug gate (non-fatal if missing)
+    rug_gate_service.load_detector()
     # Start dual token feed (Helius primary + pumpportal supplemental)
     start_feed()
     yield
@@ -100,6 +104,7 @@ app.include_router(model_router.router,  prefix="/api", tags=["model"])
 app.include_router(bot_router.router)
 app.include_router(sniper_router.router)
 app.include_router(hype_router.router)
+app.include_router(strategy_lab_router.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────

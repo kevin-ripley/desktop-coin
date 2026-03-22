@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2, Upload, Bot } from 'lucide-react';
+import { Wallet, TrendingUp, AlertTriangle, Zap, Brain, Target, Copy, Play, Pause, Settings, BarChart2, Upload, Bot, FlaskConical } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { format } from 'date-fns';
 import { HeaderWallet } from './components/HeaderWallet';
@@ -12,6 +12,7 @@ import type { HypeResult } from './services/hypcApiService';
 import { getHypeScore, analyzeHype } from './services/hypcApiService';
 import { TestTransactionButton } from './components/TestTransactionButton';
 import { RiskAnalysisPanel } from './components/RiskAnalysisPanel';
+import { StrategyLabPage } from './components/StrategyLabPage';
 import { TradeSuggestionPanel } from './components/TradeSuggestionPanel';
 import { usePumpFunCoins } from './hooks/usePumpFunCoins';
 import { useRiskAnalysis } from './hooks/useRiskAnalysis';
@@ -125,7 +126,7 @@ function fmtPrice(p: number): string {
 
 export function App() {
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
-  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio' | 'bot' | 'sniper'>('scanner');
+  const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio' | 'bot' | 'sniper' | 'strategy-lab'>('scanner');
   const [trades, setTrades] = useState<Trade[]>([]);
   const [isBuying, setIsBuying] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -152,10 +153,9 @@ export function App() {
   const walletContext = useWallet();
   const { connected } = walletContext;
 
-  // Backend health check + feedback sync on mount
-  // Runs once after startup — non-blocking, all failures are silently ignored
+  // Backend health check + feedback sync on mount, then re-poll every 30s
   useEffect(() => {
-    (async () => {
+    const check = async () => {
       const online = await checkBackendHealth();
       setBackendOnline(online);
       if (!online) return;
@@ -163,7 +163,10 @@ export function App() {
       await syncFeedbackToBackend(loadFeedback());
       const status = await getBackendModelStatus();
       setBackendStatus(status);
-    })();
+    };
+    check();
+    const id = setInterval(check, 30_000);
+    return () => clearInterval(id);
   }, []);
 
   // Live pump.fun data — replaces all mock coin state and fake price intervals
@@ -238,7 +241,7 @@ export function App() {
   const botEngine = useBotEngine(allCoins, walletContext);
 
   // AI engine analysis for the selected coin
-  const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError } = useRiskAnalysis(selectedCoin);
+  const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError, rugGate } = useRiskAnalysis(selectedCoin);
 
   // Engine stats for AI Lab tab
   const engineStats = getFeedbackStats();
@@ -382,13 +385,14 @@ export function App() {
         <div className="px-3 py-6 flex-1">
           <div className="space-y-1">
             {[
-              { id: 'scanner', label: 'Live Scanner', icon: TrendingUp },
-              { id: 'analysis', label: 'Coin Analysis', icon: BarChart2 },
-              { id: 'portfolio', label: 'Portfolio', icon: Wallet },
-              { id: 'trades', label: 'My Trades', icon: Target },
-              { id: 'ai', label: 'AI Lab', icon: Brain },
-              { id: 'bot', label: 'Trading Bot', icon: Bot },
-              { id: 'sniper', label: 'Sniper Bot', icon: Target },
+              { id: 'scanner',      label: 'Live Scanner',  icon: TrendingUp },
+              { id: 'analysis',     label: 'Coin Analysis', icon: BarChart2 },
+              { id: 'portfolio',    label: 'Portfolio',     icon: Wallet },
+              { id: 'trades',       label: 'My Trades',     icon: Target },
+              { id: 'ai',           label: 'AI Lab',        icon: Brain },
+              { id: 'bot',          label: 'Trading Bot',   icon: Bot },
+              { id: 'sniper',       label: 'Sniper Bot',    icon: Target },
+              { id: 'strategy-lab', label: 'Strategy Lab',  icon: FlaskConical },
             ].map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
@@ -896,6 +900,7 @@ export function App() {
                           error={riskError}
                           mintAddress={selectedCoin.address}
                           coinName={selectedCoin.name}
+                          rugGate={rugGate}
                         />
                       </div>
                       {riskResult && riskFeatures && !riskLoading && (
@@ -1631,6 +1636,21 @@ export function App() {
           {activeTab === 'sniper' && (
             <div className="max-w-5xl mx-auto">
               <SniperBotPage coins={allCoins} />
+            </div>
+          )}
+
+          {activeTab === 'strategy-lab' && (
+            <div className="max-w-4xl mx-auto h-full">
+              <div className="mb-6">
+                <h1 className="text-3xl font-semibold tracking-tighter">Strategy Lab</h1>
+                <p className="text-zinc-400 mt-1 text-sm">
+                  Paper backtest · AI strategy optimizer · Second-layer rug gate
+                </p>
+              </div>
+              <StrategyLabPage
+                selectedCoin={selectedCoin}
+                backendOnline={backendOnline}
+              />
             </div>
           )}
         </div>

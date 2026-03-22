@@ -9,13 +9,26 @@ import {
   logAnalysis,
 } from '../engine';
 import { enrichFeaturesFromDex } from '../services/dexScreenerService';
-import { enrichFeaturesFromBirdeye } from '../services/birdeyeService';
 import {
   getMLPrediction,
   reportAnalysisToBackend,
   type MLPrediction,
 } from '../services/backendService';
 import { loadFeedback } from '../engine/feedback';
+import {
+  getRugGatePrediction,
+  type RugGateResult,
+} from '../services/strategyLabService';
+
+/** Cache full analysis results for 5 minutes to avoid re-fetching on re-selection. */
+const CACHE_TTL_MS = 5 * 60_000;
+interface CachedAnalysis {
+  result: RiskResult;
+  features: EngineFeatures;
+  rugGate: RugGateResult | null;
+  ts: number;
+}
+const analysisCache = new Map<string, CachedAnalysis>();
 
 /** Blend rule-based scores with ML prediction when backend has enough data. */
 function blendWithML(base: RiskResult, ml: MLPrediction): RiskResult {
@@ -51,44 +64,50 @@ function blendWithML(base: RiskResult, ml: MLPrediction): RiskResult {
 }
 
 export function useRiskAnalysis(selectedCoin: Coin | null) {
-  const [result, setResult] = useState<RiskResult | null>(null);
+  const [result,   setResult]   = useState<RiskResult | null>(null);
   const [features, setFeatures] = useState<EngineFeatures | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loading,  setLoading]  = useState(false);
+  const [error,    setError]    = useState<string | null>(null);
+  const [rugGate,  setRugGate]  = useState<RugGateResult | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    if (!selectedCoin) { setResult(null); setFeatures(null); return; }
+    if (!selectedCoin) { setResult(null); setFeatures(null); setRugGate(null); return; }
+
+    // Serve from cache if recent enough — avoids re-fetching on coin re-selection
+    const cached = analysisCache.get(selectedCoin.address);
+    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+      setResult(cached.result);
+      setFeatures(cached.features);
+      setRugGate(cached.rugGate);
+      return;
+    }
 
     setLoading(true);
     setError(null);
     setFeatures(null);
+    setRugGate(null);
 
     (async () => {
       try {
         // Step 1: fast score from existing Coin data
-        const fastFeats = coinToFeatures(selectedCoin);
+        const fastFeats  = coinToFeatures(selectedCoin);
         const fastResult = scoreToken(selectedCoin.address, fastFeats, 'fast');
         if (!cancelled) setResult(fastResult);
 
         // Step 2: enrich with Solana RPC on-chain data
-        // Pass raydiumPool for LP lock check on graduated coins
         const onChainFeats = await enrichFeaturesOnChain(
           selectedCoin.address,
           fastFeats,
           selectedCoin.raydiumPool,
         );
 
-        // Step 2.5: enrich with DexScreener market data (maxDrawdown1h, botVolumeRatio,
-        //           volume5m, dexBoostActive, priorLaunchMaxMcap via same-symbol search)
-        const dexFeats = await enrichFeaturesFromDex(
+        // Step 2.5: enrich with DexScreener market data (includes holderGrowth24h proxy)
+        const fullFeats = await enrichFeaturesFromDex(
           selectedCoin.address,
           onChainFeats,
           selectedCoin.symbol,
         );
-
-        // Step 2.7: Birdeye token analytics (holderGrowth24h, holder count, price change)
-        const fullFeats = await enrichFeaturesFromBirdeye(selectedCoin.address, dexFeats);
 
         const fullResult = scoreToken(selectedCoin.address, fullFeats, 'full');
         if (!cancelled) setFeatures(fullFeats);
@@ -104,26 +123,26 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
           ? { ...fullResult, explanation: ollamaResult }
           : fullResult;
 
-        // Step 4: backend ML prediction (runs in parallel with Ollama)
-        // - If model is trained, blend ML probability with rule-based scores
-        // - Also reports features to backend so it can train on this coin later
-        // Look up any previously recorded outcome for this coin in localStorage
+        // Step 4: backend ML prediction + rug gate (in parallel, fire-and-forget report)
         const existingOutcome = loadFeedback()
           .find(e => e.mintAddress === selectedCoin.address)?.outcome ?? 'unknown';
 
-        const [mlPred] = await Promise.all([
+        // reportAnalysisToBackend is fire-and-forget — don't block score display on it
+        reportAnalysisToBackend(
+          selectedCoin.address,
+          selectedCoin.name,
+          fullFeats,
+          fullResult.scores.overallRiskScore,
+          fullResult.scores.confidenceScore,
+          fullResult.category,
+          fullResult.modelVersion,
+          fullResult.flags.map((f) => f.code),
+          existingOutcome,
+        );
+
+        const [mlPred, rugGatePred] = await Promise.all([
           getMLPrediction(selectedCoin.address, fullFeats),
-          reportAnalysisToBackend(
-            selectedCoin.address,
-            selectedCoin.name,
-            fullFeats,
-            fullResult.scores.overallRiskScore,
-            fullResult.scores.confidenceScore,
-            fullResult.category,
-            fullResult.modelVersion,
-            fullResult.flags.map((f) => f.code),
-            existingOutcome,
-          ),
+          getRugGatePrediction(selectedCoin.address, fullFeats),
         ]);
 
         if (mlPred) {
@@ -131,7 +150,15 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
         }
 
         if (!cancelled) {
+          // Cache the completed analysis for 5 minutes
+          analysisCache.set(selectedCoin.address, {
+            result: finalResult,
+            features: fullFeats,
+            rugGate: rugGatePred,
+            ts: Date.now(),
+          });
           setResult(finalResult);
+          setRugGate(rugGatePred);
           logAnalysis(finalResult, selectedCoin.name);
         }
       } catch (e: any) {
@@ -146,5 +173,5 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
     return () => { cancelled = true; };
   }, [selectedCoin?.address]);
 
-  return { result, features, loading, error };
+  return { result, features, loading, error, rugGate };
 }

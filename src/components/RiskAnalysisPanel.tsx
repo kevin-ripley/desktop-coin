@@ -3,6 +3,7 @@ import { AlertTriangle, Shield, Info, Loader2, CheckCircle2, XCircle } from 'luc
 import type { RiskResult } from '../engine/types';
 import { recordOutcome, loadFeedback, wasModelCorrect } from '../engine/feedback';
 import type { OutcomeLabel, FeedbackEntry } from '../engine/feedback';
+import type { RugGateResult } from '../services/strategyLabService';
 
 interface Props {
   result: RiskResult | null;
@@ -10,6 +11,7 @@ interface Props {
   error: string | null;
   mintAddress?: string;
   coinName?: string;
+  rugGate?: RugGateResult | null;
 }
 
 const categoryLabel: Record<string, string> = {
@@ -35,10 +37,11 @@ const outcomeConfig: Record<OutcomeLabel, { label: string; color: string; bg: st
 };
 
 export const RiskAnalysisPanel: React.FC<Props> = ({
-  result, loading, error, mintAddress, coinName,
+  result, loading, error, mintAddress, coinName, rugGate,
 }) => {
   const [existingEntry, setExistingEntry] = useState<FeedbackEntry | null>(null);
   const [justRecorded, setJustRecorded]   = useState<OutcomeLabel | null>(null);
+  const [isRecording,  setIsRecording]    = useState(false);
 
   // Load existing outcome from localStorage whenever the selected coin changes
   useEffect(() => {
@@ -49,18 +52,22 @@ export const RiskAnalysisPanel: React.FC<Props> = ({
   }, [mintAddress]);
 
   const handleOutcome = (outcome: OutcomeLabel) => {
-    if (!mintAddress) return;
-    recordOutcome(
-      mintAddress,
-      outcome,
-      '',
-      coinName ?? mintAddress,
-      result?.scores.overallRiskScore ?? -1,
-    );
-    setJustRecorded(outcome);
-    // Refresh stored entry
-    const entries = loadFeedback();
-    setExistingEntry(entries.find(e => e.mintAddress === mintAddress) ?? null);
+    if (!mintAddress || isRecording) return;
+    setIsRecording(true);
+    try {
+      recordOutcome(
+        mintAddress,
+        outcome,
+        '',
+        coinName ?? mintAddress,
+        result?.scores.overallRiskScore ?? -1,
+      );
+      setJustRecorded(outcome);
+      const entries = loadFeedback();
+      setExistingEntry(entries.find(e => e.mintAddress === mintAddress) ?? null);
+    } finally {
+      setIsRecording(false);
+    }
   };
 
   if (loading && !result) {
@@ -125,6 +132,23 @@ export const RiskAnalysisPanel: React.FC<Props> = ({
           </div>
         </div>
       </div>
+
+      {/* Rug gate second-layer badge */}
+      {rugGate?.model_available && (
+        <div className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs border ${
+          rugGate.is_rug
+            ? 'bg-red-950/60 border-red-700 text-red-300'
+            : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+        }`}>
+          <Shield className={`w-3.5 h-3.5 flex-none ${rugGate.is_rug ? 'text-red-400' : 'text-zinc-500'}`} />
+          <span>
+            <span className="font-semibold">Rug Gate:</span>{' '}
+            {rugGate.is_rug
+              ? `BLOCKED — ${(rugGate.probability * 100).toFixed(0)}% rug probability`
+              : `CLEAR — ${(rugGate.probability * 100).toFixed(0)}% rug probability`}
+          </span>
+        </div>
+      )}
 
       {/* 3 sub-scores */}
       <div className="grid grid-cols-3 gap-2 text-center text-xs">
@@ -219,13 +243,14 @@ export const RiskAnalysisPanel: React.FC<Props> = ({
               <button
                 key={o}
                 onClick={() => handleOutcome(o)}
+                disabled={isRecording}
                 title={
                   o === 'rugged'    ? 'Intentional exit — LP pulled, dev dumped, near-total loss' :
                   o === 'collapsed' ? 'Organic death — faded or abandoned, significant loss' :
                   o === 'held'      ? 'Coin survived — maintaining a solid MC, stable to moderate gains' :
                   'Rare — consistently and constantly exploding higher in MC'
                 }
-                className={`py-2 rounded-lg text-[10px] font-semibold uppercase tracking-wide border transition hover:opacity-90
+                className={`py-2 rounded-lg text-[10px] font-semibold uppercase tracking-wide border transition hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed
                   ${o === 'rugged'    ? 'border-red-800    text-red-400    hover:bg-red-950' : ''}
                   ${o === 'collapsed' ? 'border-orange-800 text-orange-400 hover:bg-orange-950' : ''}
                   ${o === 'held'      ? 'border-blue-800   text-blue-400   hover:bg-blue-950' : ''}

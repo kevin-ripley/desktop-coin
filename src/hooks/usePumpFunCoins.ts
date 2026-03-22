@@ -148,12 +148,12 @@ export function usePumpFunCoins(): UsePumpFunCoinsResult {
         // Forward to backend velocity tracker (fire-and-forget)
         forwardTradeEvent(trade.mint, trade.traderPublicKey, trade.vSolInBondingCurve, now);
 
-        // Update rolling 5-minute trade buffer for this mint
+        // Update rolling 5-minute trade buffer for this mint (capped at 50 entries)
         const buf = tradeBufferRef.current.get(trade.mint) ?? [];
         const newBuf = [
           ...buf.filter((t) => t.time > fiveMinAgo),
           { time: now, sol: trade.solAmount },
-        ];
+        ].slice(-50);
         tradeBufferRef.current.set(trade.mint, newBuf);
 
         // Derived values from trade

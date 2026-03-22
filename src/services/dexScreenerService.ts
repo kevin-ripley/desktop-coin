@@ -218,6 +218,20 @@ export async function enrichFeaturesFromDex(
     devExitScore = Math.min(1, (1 - buyPressureH1) * Math.abs(maxDrawdown1h / 100));
   }
 
+  // holderGrowth24h: buy-acceleration ratio as a proxy for wallet growth.
+  // Compares the h1 buy rate vs the 6h average buy rate (h6Buys / 6).
+  // Positive = buyers accelerating (more wallets entering); negative = decelerating.
+  // Replaces the Birdeye uniqueWallet metric — free, uses already-fetched txns data.
+  let holderGrowth24h = feats.holderGrowth24h ?? null;
+  if (holderGrowth24h == null) {
+    const h6BaseRate = h6Buys / 6;
+    if (h6BaseRate > 0) {
+      holderGrowth24h = ((h1Buys / h6BaseRate) - 1) * 100;
+    } else if (h1Buys > 0) {
+      holderGrowth24h = null; // not enough baseline data
+    }
+  }
+
   return {
     ...feats,
     maxDrawdown1h,
@@ -234,5 +248,6 @@ export async function enrichFeaturesFromDex(
     volumeH1usd,
     volumeH6usd,
     devExitScore,
+    holderGrowth24h,
   };
 }
