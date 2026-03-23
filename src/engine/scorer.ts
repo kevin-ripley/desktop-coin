@@ -88,6 +88,7 @@ export function scoreToken(
   if (feats.maxDrawdown1h !== null && feats.maxDrawdown1h < -40)   collapseScore += 18;
   if (feats.buyPressureH1 !== null && feats.buyPressureH1 < 0.35)  collapseScore += 14;
   if (flags.some(f => f.code === 'HIGH_LAUNCH_VELOCITY'))          collapseScore += 12;
+  if (flags.some(f => f.code === 'HIGH_VOLATILITY_1H'))            collapseScore += 10;
   // Reduce on positive signals
   if (feats.isGraduated)                                   collapseScore -= 15;
   if (feats.holderCount !== null && feats.holderCount > 300) collapseScore -= 12;
@@ -187,7 +188,19 @@ export function coinToFeatures(coin: Coin): EngineFeatures {
     timeToAthMinutes: null,
     maxDrawdown1h: null,
     holderGrowth24h: null,
-    volatility1h: null,
+    volatility1h: (() => {
+      const prices = (coin.priceHistory ?? []).map(p => p.price).filter(p => p > 0);
+      if (prices.length < 5) return null;
+      const slice = prices.slice(-12);
+      const logReturns: number[] = [];
+      for (let i = 1; i < slice.length; i++) {
+        logReturns.push(Math.log(slice[i] / slice[i - 1]));
+      }
+      if (logReturns.length === 0) return null;
+      const mean = logReturns.reduce((a, b) => a + b, 0) / logReturns.length;
+      const variance = logReturns.reduce((a, b) => a + (b - mean) ** 2, 0) / logReturns.length;
+      return Math.sqrt(variance) * 100; // std dev of log returns as %
+    })(),
 
     // Social signals (from IPFS metadata, available after enrichment)
     hasTwitter: !!coin.twitter,

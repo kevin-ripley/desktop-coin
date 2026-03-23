@@ -226,23 +226,36 @@ export async function fetchWalletTrades(walletAddress: string): Promise<Imported
     throw new Error('VITE_HELIUS_API_KEY is not set. Check your .env.local file.');
   }
 
-  // Fetch all recent transactions (no type filter — pump.fun trades are often
-  // classified as UNKNOWN by Helius, not SWAP, so filtering by type misses them)
-  const url = `${HELIUS_API}/addresses/${encodeURIComponent(walletAddress)}/transactions` +
-    `?api-key=${HELIUS_KEY}&limit=100`;
+  // Fetch ALL transactions via pagination (Helius returns max 100 per request).
+  // No type filter — pump.fun trades are classified as UNKNOWN by Helius, not SWAP.
+  const allTxns: HeliusTx[] = [];
+  let beforeSig: string | undefined;
+  const MAX_PAGES = 10; // safety cap: 10 × 100 = 1000 transactions max
 
-  const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Helius API returned HTTP ${res.status}${body ? ': ' + body.slice(0, 120) : ''}. Check your API key.`);
+  for (let page = 0; page < MAX_PAGES; page++) {
+    let url = `${HELIUS_API}/addresses/${encodeURIComponent(walletAddress)}/transactions` +
+      `?api-key=${HELIUS_KEY}&limit=100`;
+    if (beforeSig) url += `&before=${beforeSig}`;
+
+    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Helius API returned HTTP ${res.status}${body ? ': ' + body.slice(0, 120) : ''}. Check your API key.`);
+    }
+
+    const batch: HeliusTx[] = await res.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+
+    allTxns.push(...batch);
+    // Use the last signature as cursor for the next page
+    beforeSig = batch[batch.length - 1].signature;
+    // If we got fewer than 100, there are no more pages
+    if (batch.length < 100) break;
   }
-
-  const txns: HeliusTx[] = await res.json();
-  if (!Array.isArray(txns)) throw new Error('Helius returned unexpected data format.');
 
   const raw: ImportedTrade[] = [];
 
-  for (const tx of txns) {
+  for (const tx of allTxns) {
     const ts   = (tx.timestamp ?? 0) * 1000;
     const sig  = tx.signature;
     const swap = tx.events?.swap;

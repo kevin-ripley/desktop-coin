@@ -27,10 +27,10 @@ router = APIRouter(prefix="/api/sniper", tags=["sniper"])
 # ── Request schemas ─────────────────────────────────────────────────────────
 
 class StartSniperRequest(BaseModel):
-    strategy:            str   = "survivor"   # 'survivor' | 'pregrad' | 'both'
+    strategy:            str   = "survivor"   # 'survivor' | 'pregrad' | 'both' | 'mature'
     position_sol:        float = 0.10
     stop_loss_pct:       float = 0.15
-    take_profit_pct:     float = 0.50
+    take_profit_pct:     float = 0.35
     max_positions:       int   = 5
     max_bot_ratio:       float = 0.70
     min_holder_count:    int   = 30
@@ -43,7 +43,16 @@ class StartSniperRequest(BaseModel):
     mc_max_usd:          float = 60_000.0
     min_age_seconds:     int   = 90
     max_age_seconds:     int   = 480
-    min_buy_pressure:    float = 0.45
+    min_buy_pressure:        float = 0.45
+    min_volume_h1_usd:       float = 10_000.0
+    min_h1_volume_survivor:  float = 2_000.0
+    max_h1_dump_pct:         float = -25.0
+    daily_loss_limit_sol:    float = -0.5
+    price_check_interval_ms: int   = 5000
+    price_check_duration_ms: int   = 0
+    sell_slippage_pct:       float = 0.25
+    bypass_filters:          bool  = False
+    enable_moonbag:          bool  = True
 
 
 class CandidateSchema(BaseModel):
@@ -60,8 +69,9 @@ class CandidateSchema(BaseModel):
     liquidity_usd:    float = 0.0
     age_seconds:      int   = 0
     risk_score:       float = 100.0
-    mint_revoked:     bool  = False
-    has_socials:      bool  = False
+    mint_revoked:       bool  = False
+    mint_revoked_known: bool  = False   # True only when Helius confirmed the status
+    has_socials:        bool  = False
     lp_locked:        bool  = False
     dev_hold_pct:     float = 0.0
     price_change_5m:  float = 0.0
@@ -135,3 +145,34 @@ async def get_trades(
 async def get_logs(limit: int = 200) -> dict:
     """Return diagnostic log buffer, newest first."""
     return {"logs": sniper_service.get_logs(limit=limit)}
+
+
+@router.get("/analytics")
+async def get_analytics() -> dict:
+    """
+    Return per-strategy and per-exit-reason performance breakdowns.
+    Also includes best/worst 5 trades by P&L.
+    """
+    return sniper_service.get_analytics()
+
+
+@router.post("/close-all")
+async def close_all() -> dict:
+    """Immediately close all open positions (live sell or paper sell)."""
+    return await sniper_service.close_all_positions()
+
+
+class SellTokenRequest(BaseModel):
+    mint: str
+
+
+@router.post("/sell-token")
+async def sell_token(req: SellTokenRequest) -> dict:
+    """Sell all of a specific token from the bot wallet."""
+    return await sniper_service.sell_token_by_mint(req.mint)
+
+
+@router.post("/sweep")
+async def sweep_profits() -> dict:
+    """Transfer withdrawable balance (above 0.1 SOL reserve) from bot wallet to CUMULITIVE_WALLET."""
+    return await sniper_service.sweep_to_cumulative()

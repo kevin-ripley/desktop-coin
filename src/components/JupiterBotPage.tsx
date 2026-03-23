@@ -18,7 +18,7 @@
  *   Row 2   — Scan log / Round-trip history
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Bot, Play, Square, RefreshCw, ArrowLeftRight, Zap,
   TrendingUp, TrendingDown, Clock, Activity, AlertTriangle,
@@ -153,6 +153,15 @@ export function JupiterBotPage({ coins = [] }: Props) {
   const [botLogs, setBotLogs]         = useState<BotLogEntry[]>([]);
   const [logFilter, setLogFilter]     = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
   const [showDebug, setShowDebug]     = useState(false);
+
+  // ── Fee drag preview (computed from draft config) ─────────────────────
+  // Formula: (priority_fee_lamports × 2 + 10_000 base fee) / position_lamports × 100
+  // PRIORITY_FEE_LEVELS values are total lamports per tx (not µLam/CU).
+  const feeDragPct = useMemo(() => {
+    const lams = PRIORITY_FEE_LEVELS[draft.priorityFeeLevel] ?? 50_000;
+    const posLam = (draft.inputAmountSol ?? 0.01) * 1e9;
+    return ((lams * 2 + 10_000) / posLam) * 100;
+  }, [draft.priorityFeeLevel, draft.inputAmountSol]);
 
   // ── Fetch public key once on mount ────────────────────────────────────
   useEffect(() => {
@@ -508,6 +517,38 @@ export function JupiterBotPage({ coins = [] }: Props) {
                   onChange={e => setDraft(d => ({ ...d, inputAmountSol: parseFloat(e.target.value) || 0.01 }))}
                   className="w-full bg-zinc-800 border border-zinc-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-purple-500"
                 />
+                {/* Quick presets */}
+                <div className="flex gap-1.5 mt-1.5">
+                  {[0.01, 0.05, 0.1].map(amt => (
+                    <button
+                      key={amt}
+                      onClick={() => setDraft(d => ({ ...d, inputAmountSol: amt }))}
+                      className={`flex-1 py-1 rounded-lg text-[10px] border transition-colors ${
+                        draft.inputAmountSol === amt
+                          ? 'bg-purple-500/20 border-purple-500/50 text-purple-300'
+                          : 'bg-zinc-800 border-zinc-700 text-zinc-500 hover:text-white'
+                      }`}
+                    >{amt} SOL</button>
+                  ))}
+                </div>
+                {/* Fee drag indicator */}
+                <div className="flex items-center gap-2 mt-1.5">
+                  <span className="text-[10px] text-zinc-500">Fee drag:</span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                    feeDragPct < 0.5  ? 'bg-emerald-500/20 text-emerald-400' :
+                    feeDragPct < 2.0  ? 'bg-amber-500/20  text-amber-400'   :
+                                        'bg-red-500/20    text-red-400'
+                  }`}>
+                    {feeDragPct.toFixed(2)}%
+                  </span>
+                </div>
+                {/* Warning if fee drag exceeds min spread */}
+                {feeDragPct > draft.minSpreadPct && draft.strategy !== 'roundtrip' && (
+                  <div className="mt-1.5 text-[10px] text-red-400 flex items-start gap-1">
+                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                    Fee drag ({feeDragPct.toFixed(2)}%) exceeds min spread ({draft.minSpreadPct.toFixed(1)}%) — no trades will be profitable at this size.
+                  </div>
+                )}
               </div>
 
               {/* Strategy-specific controls */}

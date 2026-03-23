@@ -15,15 +15,16 @@ Run from backend/ directory:
 from __future__ import annotations
 
 import os
+import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-# Load .env first, then .env.local (override=False keeps .env values if both set)
+# Load .env first, then .env.local overrides (local settings take precedence)
 load_dotenv()
-load_dotenv(".env.local", override=False)
+load_dotenv(".env.local", override=True)
 
 # Relative imports work when the package is run as `uvicorn backend.main:app`
 # from the project root, which is the recommended invocation.
@@ -52,6 +53,22 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     """Create DB tables on startup (idempotent). Load/generate bot keypair."""
     _models.Base.metadata.create_all(bind=engine)
     _hype_models.Base.metadata.create_all(bind=engine)
+
+    # Prune SpreadObservation rows older than 7 days to keep the table lean
+    try:
+        from .db.database import SessionLocal as _SessionLocal
+        from .db.models import SpreadObservation as _SpreadObs
+        _cutoff_ms = int(time.time() * 1000) - 7 * 24 * 3_600_000
+        _db = _SessionLocal()
+        try:
+            deleted = _db.query(_SpreadObs).filter(_SpreadObs.observed_at < _cutoff_ms).delete()
+            _db.commit()
+            if deleted:
+                print(f"[startup] Pruned {deleted} SpreadObservation rows older than 7 days")
+        finally:
+            _db.close()
+    except Exception as _exc:
+        print(f"[startup] SpreadObservation pruning failed (non-fatal): {_exc}")
     # Ensure models/ directory exists so the trainer can write artefacts
     models_dir = os.getenv("MODEL_DIR", "./models")
     os.makedirs(models_dir, exist_ok=True)

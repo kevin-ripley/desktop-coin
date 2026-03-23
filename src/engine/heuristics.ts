@@ -219,5 +219,15 @@ export function applyRugHeuristics(feats: EngineFeatures): RiskFlag[] {
     });
   }
 
+  // HIGH_VOLATILITY_1H — extreme price swings suggest wash trading or pump-and-dump cycle
+  if (feats.volatility1h !== null && feats.volatility1h > 60) {
+    flags.push({
+      code: 'HIGH_VOLATILITY_1H',
+      label: 'Extreme 1h price volatility',
+      severity: 'medium',
+      details: `Log-return std dev is ${feats.volatility1h.toFixed(1)}% — abnormally high price swings consistent with manipulation or wash trading.`,
+    });
+  }
+
   return flags;
 }

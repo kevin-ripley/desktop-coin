@@ -43,14 +43,24 @@ import { useWallet } from '@solana/wallet-adapter-react';
 import '@solana/wallet-adapter-react-ui/styles.css';
 import { TradeImportModal } from './components/TradeImportModal';
 import { TradeConfirmModal } from './components/TradeConfirmModal';
+import { TradeAnalyticsPanel } from './components/TradeAnalyticsPanel';
 import { BotControlPanel } from './components/BotControlPanel';
 import { useBotEngine } from './hooks/useBotEngine';
 import { useDexScreenerFeed } from './hooks/useDexScreenerFeed';
 import {
   loadImportedTrades,
   saveImportedTrades,
+  fetchWalletTrades,
   type ImportedTrade,
 } from './services/tradeImportService';
+import {
+  getSniperStatus,
+  closeAllPositions,
+  sellTokenByMint,
+  type SniperPosition,
+  type SniperTrade,
+  type SellTokenResult,
+} from './services/sniperApiService';
 
 export interface Coin {
   id: number;
@@ -150,6 +160,15 @@ export function App() {
   const [researchError, setResearchError] = useState<string | null>(null);
   const [importedTrades, setImportedTrades] = useState<ImportedTrade[]>(() => loadImportedTrades());
   const [showImportModal, setShowImportModal] = useState(false);
+  const [sniperPositions, setSniperPositions] = useState<SniperPosition[]>([]);
+  const [sniperTrades, setSniperTrades]       = useState<SniperTrade[]>([]);
+  const [sniperRunning, setSniperRunning]     = useState(false);
+  const [sniperClosingAll, setSniperClosingAll] = useState(false);
+  const [botWalletTrades, setBotWalletTrades] = useState<ImportedTrade[]>([]);
+  const [botWalletLoading, setBotWalletLoading] = useState(false);
+  const [botWalletError, setBotWalletError]   = useState<string | null>(null);
+  const [sellingMints, setSellingMints]       = useState<Set<string>>(new Set());
+  const [sellResults, setSellResults]         = useState<SellTokenResult[]>([]);
   const walletContext = useWallet();
   const { connected } = walletContext;
 
@@ -168,6 +187,42 @@ export function App() {
     const id = setInterval(check, 30_000);
     return () => clearInterval(id);
   }, []);
+
+  // Poll sniper bot status for portfolio view (positions + trade history)
+  useEffect(() => {
+    const poll = async () => {
+      const s = await getSniperStatus();
+      if (s) {
+        setSniperPositions(s.open_positions);
+        setSniperTrades(s.closed_trades);
+        setSniperRunning(s.is_running);
+      }
+    };
+    poll();
+    const id = setInterval(poll, 5_000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Fetch bot wallet on-chain trades when Portfolio tab is active
+  const BOT_WALLET = '2KXbDkskyP9RRz8PKTXxxExBnsALnWLFSpje1UrUPMEz';
+  useEffect(() => {
+    if (activeTab !== 'portfolio') return;
+    if (botWalletTrades.length > 0) return; // already loaded this session
+    let cancelled = false;
+    (async () => {
+      setBotWalletLoading(true);
+      setBotWalletError(null);
+      try {
+        const trades = await fetchWalletTrades(BOT_WALLET);
+        if (!cancelled) setBotWalletTrades(trades);
+      } catch (e: unknown) {
+        if (!cancelled) setBotWalletError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) setBotWalletLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Live pump.fun data — replaces all mock coin state and fake price intervals
   const { coins, isLoading: coinsLoading, error: coinsError, wsConnected, refreshCountdown, forceRefresh } = usePumpFunCoins();
@@ -924,18 +979,15 @@ export function App() {
 
           {activeTab === 'portfolio' && (() => {
             const openTrades = trades.filter(t => !t.status || t.status === 'open');
-            const totalInvested = openTrades.reduce((s, t) => s + t.amountSol, 0);
-            const totalCurrentValue = openTrades.reduce((s, t) => {
-              const gain = (t.pnl / 100) * t.amountSol;
-              return s + t.amountSol + gain;
-            }, 0);
-            const totalPnlPct = totalInvested > 0
-              ? ((totalCurrentValue - totalInvested) / totalInvested) * 100
-              : 0;
 
             const importedOpen   = importedTrades.filter(t => t.type === 'buy');
             const importedClosed = importedTrades.filter(t => t.type === 'closed' || t.type === 'sell');
             const syncedCount    = importedTrades.filter(t => t.learningSynced).length;
+
+            // Bot wallet totals
+            const botTotalPnlSol = sniperPositions.reduce((s, p) => s + (p.pnl_sol ?? 0), 0);
+            const botTotalInvested = sniperPositions.reduce((s, p) => s + p.entry_sol, 0);
+            const botClosedPnlSol = sniperTrades.reduce((s, t) => s + t.pnl_sol, 0);
 
             return (
               <div>
@@ -943,7 +995,7 @@ export function App() {
                 <div className="flex items-end justify-between mb-2">
                   <div>
                     <h1 className="text-4xl font-semibold tracking-tighter">Portfolio</h1>
-                    <p className="text-zinc-400">Simulated positions + imported Axiom trades</p>
+                    <p className="text-zinc-400">Bot wallet positions, trade history, and imported trades</p>
                   </div>
                   <button
                     onClick={() => setShowImportModal(true)}
@@ -952,6 +1004,405 @@ export function App() {
                     <Upload className="w-4 h-4" />
                     Import Trades
                   </button>
+                </div>
+
+                {/* ── Bot Wallet Summary ──────────────────────────────────── */}
+                <div className="grid grid-cols-4 gap-4 mb-6">
+                  <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                    <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Bot Open Positions</div>
+                    <div className="text-2xl font-semibold">{sniperPositions.length}</div>
+                    {sniperRunning && <div className="text-xs text-emerald-400 mt-1">Bot running</div>}
+                  </div>
+                  <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                    <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Open Invested</div>
+                    <div className="text-2xl font-semibold">{botTotalInvested.toFixed(3)} SOL</div>
+                  </div>
+                  <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                    <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Unrealised P&L</div>
+                    <div className={`text-2xl font-semibold ${botTotalPnlSol >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                      {botTotalPnlSol >= 0 ? '+' : ''}{botTotalPnlSol.toFixed(4)} SOL
+                    </div>
+                  </div>
+                  <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
+                    <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Realised P&L</div>
+                    <div className={`text-2xl font-semibold ${botClosedPnlSol >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                      {botClosedPnlSol >= 0 ? '+' : ''}{botClosedPnlSol.toFixed(4)} SOL
+                    </div>
+                    <div className="text-xs text-zinc-500 mt-1">{sniperTrades.length} trades</div>
+                  </div>
+                </div>
+
+                {/* ── Bot Open Positions ──────────────────────────────────── */}
+                <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800 mb-6">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="text-xs text-zinc-500 uppercase tracking-widest">Bot Wallet — Open Positions</div>
+                    {sniperPositions.length > 0 && (
+                      <button
+                        onClick={async () => {
+                          setSniperClosingAll(true);
+                          await closeAllPositions();
+                          const s = await getSniperStatus();
+                          if (s) { setSniperPositions(s.open_positions); setSniperTrades(s.closed_trades); }
+                          setSniperClosingAll(false);
+                        }}
+                        disabled={sniperClosingAll}
+                        className="flex items-center gap-1.5 px-4 py-2 text-xs bg-red-900/60 hover:bg-red-800 text-red-300 border border-red-800 rounded-xl transition disabled:opacity-50"
+                      >
+                        {sniperClosingAll ? 'Selling…' : `Sell All (${sniperPositions.length})`}
+                      </button>
+                    )}
+                  </div>
+                  {sniperPositions.length > 0 ? (
+                    <div className="space-y-3">
+                      {sniperPositions.map(pos => {
+                        const holdMs  = Date.now() - pos.entry_ts;
+                        const holdMin = Math.floor(holdMs / 60000);
+                        const pnlPct  = pos.pnl_pct ?? 0;
+                        const pnlSol  = pos.pnl_sol ?? 0;
+                        const pnlColor = pnlPct >= 0 ? 'text-emerald-400' : 'text-red-400';
+                        return (
+                          <div key={pos.id} className="bg-zinc-950 rounded-2xl px-6 py-4">
+                            <div className="flex items-center gap-4">
+                              <div className="flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-medium text-white">{pos.symbol}</span>
+                                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400">{pos.strategy}</span>
+                                  {pos.tp_hit && (
+                                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-yellow-900/40 text-yellow-300">MOONBAG</span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-zinc-500 font-mono mt-1">
+                                  Entry: ${pos.entry_price_usd.toFixed(8)} · Now: ${pos.current_price_usd.toFixed(8)} · MC: ${pos.entry_mc_usd >= 1000 ? `${(pos.entry_mc_usd / 1000).toFixed(1)}K` : pos.entry_mc_usd.toFixed(0)} · {holdMin}min
+                                </div>
+                              </div>
+                              <div className="text-right min-w-[120px]">
+                                <div className={`font-mono text-lg font-bold ${pnlColor}`}>
+                                  {pnlPct >= 0 ? '+' : ''}{pnlPct.toFixed(1)}%
+                                </div>
+                                <div className={`text-xs font-mono ${pnlColor}`}>
+                                  {pnlSol >= 0 ? '+' : ''}{pnlSol.toFixed(4)} SOL
+                                </div>
+                              </div>
+                              <div className="text-right text-xs text-zinc-500">
+                                <div>{pos.entry_sol.toFixed(3)} SOL</div>
+                                <div>{pos.tokens_held.toLocaleString(undefined, { maximumFractionDigits: 0 })} tkns</div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="h-24 flex items-center justify-center text-sm text-zinc-500">
+                      No open bot positions.
+                    </div>
+                  )}
+                </div>
+
+                {/* ── Bot Trade History ───────────────────────────────────── */}
+                <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800 mb-6">
+                  <div className="text-xs text-zinc-500 uppercase tracking-widest mb-4">
+                    Bot Trade History ({sniperTrades.length})
+                  </div>
+                  {sniperTrades.length > 0 ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="text-zinc-500 border-b border-zinc-800">
+                            <th className="text-left pb-2 pr-3">Token</th>
+                            <th className="text-left pb-2 pr-3">Strategy</th>
+                            <th className="text-right pb-2 pr-3">Entry MC</th>
+                            <th className="text-right pb-2 pr-3">Exit MC</th>
+                            <th className="text-right pb-2 pr-3">SOL In</th>
+                            <th className="text-right pb-2 pr-3">SOL Out</th>
+                            <th className="text-right pb-2 pr-3">P&L SOL</th>
+                            <th className="text-right pb-2 pr-3">P&L %</th>
+                            <th className="text-left pb-2 pr-3">Exit</th>
+                            <th className="text-left pb-2 pr-3">Mode</th>
+                            <th className="text-right pb-2">Time</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {[...sniperTrades].reverse().slice(0, 100).map(t => {
+                            const pnlColor = t.pnl_sol >= 0 ? 'text-emerald-400' : 'text-red-400';
+                            return (
+                              <tr key={t.id} className="border-b border-zinc-800/40 hover:bg-zinc-800/20">
+                                <td className="py-2 pr-3 text-white font-medium">{t.symbol}</td>
+                                <td className="py-2 pr-3">
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">{t.strategy}</span>
+                                </td>
+                                <td className="py-2 pr-3 text-right text-zinc-300 font-mono">
+                                  {t.entry_mc_usd >= 1_000_000 ? `$${(t.entry_mc_usd/1e6).toFixed(2)}M` :
+                                   t.entry_mc_usd >= 1_000     ? `$${(t.entry_mc_usd/1e3).toFixed(1)}K` :
+                                   `$${t.entry_mc_usd.toFixed(0)}`}
+                                </td>
+                                <td className="py-2 pr-3 text-right text-zinc-300 font-mono">
+                                  {t.exit_mc_usd >= 1_000_000 ? `$${(t.exit_mc_usd/1e6).toFixed(2)}M` :
+                                   t.exit_mc_usd >= 1_000     ? `$${(t.exit_mc_usd/1e3).toFixed(1)}K` :
+                                   `$${t.exit_mc_usd.toFixed(0)}`}
+                                </td>
+                                <td className="py-2 pr-3 text-right text-zinc-400 font-mono">{t.entry_sol.toFixed(3)}</td>
+                                <td className="py-2 pr-3 text-right text-zinc-400 font-mono">{t.exit_sol.toFixed(3)}</td>
+                                <td className={`py-2 pr-3 text-right font-mono font-semibold ${pnlColor}`}>
+                                  {t.pnl_sol >= 0 ? '+' : ''}{t.pnl_sol.toFixed(4)}
+                                </td>
+                                <td className={`py-2 pr-3 text-right font-mono font-semibold ${pnlColor}`}>
+                                  {t.pnl_pct >= 0 ? '+' : ''}{t.pnl_pct.toFixed(1)}%
+                                </td>
+                                <td className="py-2 pr-3 capitalize text-zinc-400">{t.exit_reason.replace(/_/g, ' ')}</td>
+                                <td className="py-2 pr-3">
+                                  <span className={`text-[10px] px-1.5 py-0.5 rounded ${t.simulated ? 'bg-yellow-900/30 text-yellow-400' : 'bg-emerald-900/30 text-emerald-400'}`}>
+                                    {t.simulated ? 'PAPER' : 'LIVE'}
+                                  </span>
+                                </td>
+                                <td className="py-2 text-right text-zinc-500 font-mono">
+                                  {new Date(t.exit_ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      {sniperTrades.length > 100 && (
+                        <p className="text-xs text-zinc-600 text-center pt-2">Showing 100 of {sniperTrades.length}</p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="h-24 flex items-center justify-center text-sm text-zinc-500">
+                      No bot trades yet. Start the sniper to begin trading.
+                    </div>
+                  )}
+                </div>
+
+                {/* ── Bot Wallet On-Chain History (Helius) ────────────────── */}
+                <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800 mb-6">
+                  <div className="flex items-center justify-between mb-4">
+                    <div>
+                      <div className="text-xs text-zinc-500 uppercase tracking-widest">
+                        On-Chain Wallet History
+                      </div>
+                      <div className="text-[10px] text-zinc-600 font-mono mt-0.5">
+                        {BOT_WALLET.slice(0, 8)}…{BOT_WALLET.slice(-4)}
+                      </div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        setBotWalletLoading(true);
+                        setBotWalletError(null);
+                        try {
+                          const trades = await fetchWalletTrades(BOT_WALLET);
+                          setBotWalletTrades(trades);
+                        } catch (e: unknown) {
+                          setBotWalletError(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setBotWalletLoading(false);
+                        }
+                      }}
+                      disabled={botWalletLoading}
+                      className="text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded-xl transition disabled:opacity-50"
+                    >
+                      {botWalletLoading ? 'Loading…' : 'Refresh'}
+                    </button>
+                  </div>
+
+                  {botWalletError && (
+                    <div className="text-xs text-red-400 bg-red-900/20 border border-red-800 rounded-xl px-3 py-2 mb-3">
+                      {botWalletError}
+                    </div>
+                  )}
+
+                  {botWalletLoading && botWalletTrades.length === 0 && (
+                    <div className="h-24 flex items-center justify-center text-sm text-zinc-500">
+                      Fetching wallet history from Helius…
+                    </div>
+                  )}
+
+                  {/* Sell result banners */}
+                  {sellResults.map((r, i) => (
+                    <div key={i} className={`flex items-center gap-2 px-3 py-2 rounded text-xs mb-2 ${
+                      r.ok ? 'bg-emerald-900/30 border border-emerald-700 text-emerald-300'
+                           : 'bg-red-900/30 border border-red-700 text-red-300'
+                    }`}>
+                      {r.ok ? (
+                        <>Sold {r.mint?.slice(0, 8)}… → {r.sol_received} SOL
+                          {r.tx_sig && (
+                            <a href={`https://solscan.io/tx/${r.tx_sig}`} target="_blank" rel="noopener noreferrer"
+                               className="underline ml-1">Solscan</a>
+                          )}
+                        </>
+                      ) : (
+                        <>Sell failed for {r.mint?.slice(0, 8)}…: {r.error}</>
+                      )}
+                      <button onClick={() => setSellResults(prev => prev.filter((_, j) => j !== i))}
+                              className="ml-auto hover:text-white">✕</button>
+                    </div>
+                  ))}
+
+                  {botWalletTrades.length > 0 ? (() => {
+                    const openBuys = botWalletTrades.filter(t => t.type === 'buy');
+                    const sells    = botWalletTrades.filter(t => t.type === 'sell' || t.type === 'closed');
+                    const totalPnl = sells.reduce((s, t) => s + (t.pnlSol ?? 0), 0);
+                    // Unique open mints (buys not matched with a sell)
+                    const openMints = [...new Set(openBuys.map(t => t.mintAddress))];
+
+                    const refreshWalletHistory = async () => {
+                      // Helius needs a few seconds to index new transactions
+                      setBotWalletLoading(true);
+                      await new Promise(r => setTimeout(r, 4000));
+                      try {
+                        const trades = await fetchWalletTrades(BOT_WALLET);
+                        setBotWalletTrades(trades);
+                      } catch { /* ignore */ }
+                      setBotWalletLoading(false);
+                    };
+
+                    const handleSellOne = async (mint: string, skipRefresh = false) => {
+                      setSellingMints(prev => new Set(prev).add(mint));
+                      const res = await sellTokenByMint(mint);
+                      setSellingMints(prev => { const s = new Set(prev); s.delete(mint); return s; });
+                      if (res) setSellResults(prev => [...prev, res]);
+                      if (!skipRefresh) await refreshWalletHistory();
+                    };
+
+                    const handleSellAllOpen = async () => {
+                      for (const mint of openMints) {
+                        await handleSellOne(mint, true); // skip per-sell refresh
+                      }
+                      await refreshWalletHistory(); // single refresh after all sells
+                    };
+
+                    return (
+                      <>
+                        <div className="grid grid-cols-5 gap-3 mb-3 text-xs">
+                          <div className="bg-zinc-950 rounded-xl p-3">
+                            <span className="text-zinc-500">Total Txns</span>
+                            <div className="text-white font-semibold">{botWalletTrades.length}</div>
+                          </div>
+                          <div className="bg-zinc-950 rounded-xl p-3">
+                            <span className="text-zinc-500">Buys</span>
+                            <div className="text-emerald-400 font-semibold">{openBuys.length + sells.filter(t => t.type === 'closed').length}</div>
+                          </div>
+                          <div className="bg-zinc-950 rounded-xl p-3">
+                            <span className="text-zinc-500">Sells</span>
+                            <div className="text-orange-400 font-semibold">{sells.length}</div>
+                          </div>
+                          <div className="bg-zinc-950 rounded-xl p-3">
+                            <span className="text-zinc-500">Open</span>
+                            <div className={`font-semibold ${openMints.length > 0 ? 'text-yellow-400' : 'text-zinc-400'}`}>
+                              {openMints.length}
+                            </div>
+                          </div>
+                          <div className="bg-zinc-950 rounded-xl p-3">
+                            <span className="text-zinc-500">Realised P&L</span>
+                            <div className={`font-semibold ${totalPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                              {totalPnl >= 0 ? '+' : ''}{totalPnl.toFixed(4)} SOL
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Sell All Open button */}
+                        {openMints.length > 0 && (
+                          <div className="flex items-center gap-2 mb-3">
+                            <button
+                              onClick={handleSellAllOpen}
+                              disabled={sellingMints.size > 0}
+                              className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-red-900/60 hover:bg-red-800 text-red-300 border border-red-800 rounded-xl transition disabled:opacity-50"
+                            >
+                              {sellingMints.size > 0 ? `Selling ${sellingMints.size}…` : `Sell All Open (${openMints.length})`}
+                            </button>
+                            <span className="text-[10px] text-zinc-500">
+                              {openMints.length} token{openMints.length !== 1 ? 's' : ''} with unmatched buys — may still have balance in wallet
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs">
+                            <thead>
+                              <tr className="text-zinc-500 border-b border-zinc-800">
+                                <th className="text-left pb-2 pr-3">Type</th>
+                                <th className="text-left pb-2 pr-3">Token</th>
+                                <th className="text-right pb-2 pr-3">SOL</th>
+                                <th className="text-right pb-2 pr-3">Tokens</th>
+                                <th className="text-right pb-2 pr-3">P&L SOL</th>
+                                <th className="text-right pb-2 pr-3">P&L %</th>
+                                <th className="text-right pb-2 pr-3">Time</th>
+                                <th className="text-left pb-2 pr-3">Tx</th>
+                                <th className="text-left pb-2">Action</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {[...botWalletTrades].sort((a, b) => b.timestamp - a.timestamp).map(t => {
+                                const isOpen = t.type === 'buy';
+                                const isSelling = sellingMints.has(t.mintAddress);
+                                return (
+                                  <tr key={t.id} className={`border-b border-zinc-800/40 hover:bg-zinc-800/20 ${
+                                    isOpen ? 'bg-yellow-900/10' : ''
+                                  }`}>
+                                    <td className="py-1.5 pr-3">
+                                      <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                        isOpen          ? 'bg-yellow-900/40 text-yellow-300' :
+                                        t.type === 'closed' ? 'bg-blue-900/40 text-blue-400' :
+                                        'bg-orange-900/40 text-orange-400'
+                                      }`}>
+                                        {isOpen ? 'OPEN' : t.type.toUpperCase()}
+                                      </span>
+                                    </td>
+                                    <td className="py-1.5 pr-3 text-white font-medium">
+                                      {t.tokenSymbol && t.tokenSymbol !== '???' ? t.tokenSymbol : t.tokenName}
+                                    </td>
+                                    <td className="py-1.5 pr-3 text-right text-zinc-300 font-mono">{t.amountSol.toFixed(4)}</td>
+                                    <td className="py-1.5 pr-3 text-right text-zinc-400 font-mono">
+                                      {t.tokenAmount ? t.tokenAmount.toLocaleString(undefined, { maximumFractionDigits: 0 }) : '—'}
+                                    </td>
+                                    <td className={`py-1.5 pr-3 text-right font-mono ${
+                                      t.pnlSol !== undefined ? (t.pnlSol >= 0 ? 'text-emerald-400' : 'text-red-400') : 'text-zinc-600'
+                                    }`}>
+                                      {t.pnlSol !== undefined ? `${t.pnlSol >= 0 ? '+' : ''}${t.pnlSol.toFixed(4)}` : '—'}
+                                    </td>
+                                    <td className={`py-1.5 pr-3 text-right font-mono ${
+                                      t.pnlPct !== undefined ? (t.pnlPct >= 0 ? 'text-emerald-400' : 'text-red-400') : 'text-zinc-600'
+                                    }`}>
+                                      {t.pnlPct !== undefined ? `${t.pnlPct >= 0 ? '+' : ''}${t.pnlPct.toFixed(1)}%` : '—'}
+                                    </td>
+                                    <td className="py-1.5 pr-3 text-right text-zinc-500 font-mono">
+                                      {new Date(t.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                      {' '}
+                                      <span className="text-zinc-600">{new Date(t.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span>
+                                    </td>
+                                    <td className="py-1.5 pr-3">
+                                      {t.signature && (
+                                        <a href={`https://solscan.io/tx/${t.signature}`}
+                                           target="_blank" rel="noopener noreferrer"
+                                           className="text-[10px] text-zinc-500 hover:text-zinc-300 underline">
+                                          {t.signature.slice(0, 8)}…
+                                        </a>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5">
+                                      {isOpen && (
+                                        <button
+                                          onClick={() => handleSellOne(t.mintAddress)}
+                                          disabled={isSelling}
+                                          className="text-[10px] px-2 py-1 bg-red-900/50 hover:bg-red-800 text-red-300 border border-red-800 rounded transition disabled:opacity-50"
+                                        >
+                                          {isSelling ? 'Selling…' : 'Sell'}
+                                        </button>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    );
+                  })() : !botWalletLoading && (
+                    <div className="h-24 flex items-center justify-center text-sm text-zinc-500">
+                      No on-chain trades found for this wallet.
+                    </div>
+                  )}
                 </div>
 
                 {/* AI learning banner */}
@@ -967,37 +1418,16 @@ export function App() {
                   </div>
                 )}
 
-                {/* Summary bar */}
-                {openTrades.length > 0 && (
-                  <div className="grid grid-cols-3 gap-4 mb-6">
-                    <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
-                      <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Open Positions</div>
-                      <div className="text-2xl font-semibold">{openTrades.length}</div>
-                    </div>
-                    <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
-                      <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Total Invested</div>
-                      <div className="text-2xl font-semibold">{totalInvested.toFixed(2)} SOL</div>
-                    </div>
-                    <div className="bg-zinc-900 rounded-2xl p-5 border border-zinc-800">
-                      <div className="text-xs text-zinc-500 uppercase tracking-widest mb-1">Total P&L</div>
-                      <div className={`text-2xl font-semibold ${totalPnlPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                        {totalPnlPct >= 0 ? '+' : ''}{totalPnlPct.toFixed(1)}%
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 {/* Simulated open positions */}
-                <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800 mb-6">
-                  <div className="text-xs text-zinc-500 uppercase tracking-widest mb-4">Simulated Positions</div>
-                  {openTrades.length > 0 ? (
+                {openTrades.length > 0 && (
+                  <div className="bg-zinc-900 rounded-3xl p-6 border border-zinc-800 mb-6">
+                    <div className="text-xs text-zinc-500 uppercase tracking-widest mb-4">Simulated Positions</div>
                     <div className="space-y-3">
                       {openTrades.map(trade => {
                         const currentValue = trade.amountSol * (1 + trade.pnl / 100);
                         return (
                           <div key={trade.id} className="bg-zinc-950 rounded-2xl px-6 py-5">
                             <div className="flex items-center gap-4">
-                              <div className="text-xl">🪙</div>
                               <div className="flex-1">
                                 <div className="font-medium">{trade.coinName}</div>
                                 <div className="text-xs text-zinc-500 font-mono mt-0.5">
@@ -1023,13 +1453,8 @@ export function App() {
                         );
                       })}
                     </div>
-                  ) : (
-                    <div className="h-32 flex flex-col items-center justify-center text-center">
-                      <Target className="mx-auto text-zinc-600 w-10 h-10 mb-3" />
-                      <p className="text-sm text-zinc-500">No simulated positions. Simulate a buy from the Coin Analysis tab.</p>
-                    </div>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 {/* Imported trades */}
                 {importedTrades.length > 0 && (
@@ -1084,61 +1509,12 @@ export function App() {
                     </div>
                   </div>
                 )}
-
-                {/* Empty state when no imported trades and no simulated */}
-                {importedTrades.length === 0 && openTrades.length === 0 && (
-                  <div className="bg-zinc-900 rounded-3xl p-10 border border-zinc-800 text-center">
-                    <Upload className="mx-auto text-zinc-600 w-12 h-12 mb-4" />
-                    <p className="text-zinc-400 font-medium mb-1">Import your Axiom trades</p>
-                    <p className="text-sm text-zinc-600 max-w-sm mx-auto mb-5">
-                      Upload a CSV from Axiom or scan your wallet. Closed trades automatically teach the AI your personal win/loss patterns.
-                    </p>
-                    <button
-                      onClick={() => setShowImportModal(true)}
-                      className="px-6 py-2.5 bg-purple-700 hover:bg-purple-600 rounded-2xl text-sm font-medium transition"
-                    >
-                      Import Trades
-                    </button>
-                  </div>
-                )}
               </div>
             );
           })()}
 
           {activeTab === 'trades' && (
-            <div>
-              <div className="max-w-3xl mx-auto">
-                <h1 className="text-4xl font-semibold tracking-tighter mb-6">Trade History</h1>
-
-                <div className="space-y-3">
-                  {[...trades, {
-                    id: 98123,
-                    coinName: "GROKCAT",
-                    type: 'buy' as const,
-                    amountSol: 0.25,
-                    entryPrice: 0.00032,
-                    currentPrice: 0.00102,
-                    pnl: 218,
-                    timestamp: new Date(Date.now() - 1000000)
-                  }].map((trade, index) => (
-                    <div key={index} className="flex bg-zinc-900 rounded-3xl px-8 py-6 items-center">
-                      <div className="flex-1">
-                        <div className="flex items-center gap-4">
-                          <div className={`uppercase text-xs font-mono tracking-widest px-4 py-1 rounded-3xl ${trade.type === 'buy' ? 'bg-emerald-900 text-emerald-400' : 'bg-orange-900 text-orange-400'}`}>
-                            {trade.type.toUpperCase()}
-                          </div>
-                          <div className="font-medium text-xl">{trade.coinName}</div>
-                        </div>
-                      </div>
-                      <div className="font-mono text-right">
-                        <div className="text-emerald-400">+{trade.pnl}%</div>
-                        <div className="text-xs text-zinc-500">0.1 SOL @ {(trade.entryPrice * 1000000).toFixed(0)} sats</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <TradeAnalyticsPanel />
           )}
 
           {activeTab === 'ai' && (() => {

@@ -53,12 +53,12 @@ _LIMITER = _RateLimiter(rate=12.0)   # 12/s → safely under QuickNode's 15/s ca
 # TCP + TLS handshake on every call.  A single shared client maintains a
 # connection pool so subsequent requests to the same host reuse open sockets.
 #
-# Timeouts:
-#   connect=2s   — fail fast if the host is unreachable
-#   read=4s      — quote responses are tiny JSON; 4s is generous
-#   pool=1s      — don't wait long if all connections are busy
+# Timeouts — aggressive for fast trading:
+#   connect=1.5s — fail fast if host unreachable
+#   read=3s      — quote/swap responses are tiny JSON
+#   pool=0.5s    — don't wait for connections
 _CLIENT = httpx.AsyncClient(
-    timeout=httpx.Timeout(connect=2.0, read=4.0, write=4.0, pool=1.0),
+    timeout=httpx.Timeout(connect=1.5, read=3.0, write=3.0, pool=0.5),
     limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
 )
 
@@ -126,7 +126,9 @@ async def get_jupiter_quote(
     if only_direct_routes:
         params["onlyDirectRoutes"] = "true"
 
-    for ep in _endpoints():
+    endpoints = _endpoints()
+    for i, ep in enumerate(endpoints):
+        is_last = (i == len(endpoints) - 1)
         try:
             await _LIMITER.acquire()
             url  = f"{ep}/quote"
@@ -136,10 +138,12 @@ async def get_jupiter_quote(
                     print(f"[jupiter] quote RATE LIMITED (429) from {ep} — "
                           f"add VITE_QUICKNODE_API_ACCESS_URL with Metis add-on to avoid this")
                 elif resp.status_code == 400:
-                    # Log the full request URL so the path/params mismatch is visible
-                    print(f"[jupiter] quote 400 Bad Request from {ep}")
-                    print(f"[jupiter]   full URL: {resp.request.url}")
-                    print(f"[jupiter]   body:     {resp.text[:500]}")
+                    # Only log verbosely on the last endpoint — Metis 400s are
+                    # expected for many tokens (falls back to public Jupiter)
+                    if is_last:
+                        print(f"[jupiter] quote 400 Bad Request from {ep}")
+                        print(f"[jupiter]   full URL: {resp.request.url}")
+                        print(f"[jupiter]   body:     {resp.text[:500]}")
                 else:
                     print(f"[jupiter] quote HTTP {resp.status_code} from {ep}: {resp.text[:300]}")
                 continue
@@ -179,37 +183,46 @@ async def get_swap_transaction(
     user_public_key:          str,
     dynamic_slippage_max_bps: int = 300,
     priority_fee_lamports:    int = 50_000,
+    min_dynamic_slippage_bps: Optional[int] = None,
 ) -> Optional[dict]:
     """
     Request a swap transaction for a given quote.
     Returns the Jupiter swap response dict (containing swapTransaction base64) or None.
+
+    Always uses public Jupiter API — QuickNode Metis only supports /quote,
+    not /swap (returns 400 "this request method is not supported").
+
+    min_dynamic_slippage_bps:  Sets a floor for Jupiter's dynamic slippage
+      algorithm. Without this, Jupiter can pick very low values (e.g. 80 bps)
+      that cause Error 6014 on volatile tokens. For memecoins, set to 500+.
     """
-    body = {
+    body: dict[str, object] = {
         "quoteResponse":             quote,
         "userPublicKey":             user_public_key,
         "wrapAndUnwrapSol":          True,
         "dynamicComputeUnitLimit":   True,
-        "dynamicSlippage":           {"maxBps": dynamic_slippage_max_bps},
         "prioritizationFeeLamports": priority_fee_lamports,
     }
-    for ep in _endpoints():
-        try:
-            await _LIMITER.acquire()
-            resp = await _CLIENT.post(
-                f"{ep}/swap",
-                json=body,
-                headers={"Content-Type": "application/json"},
-                timeout=httpx.Timeout(connect=2.0, read=8.0, write=4.0, pool=1.0),
-            )
-            if not resp.is_success:
-                print(f"[jupiter] swap HTTP {resp.status_code} from {ep}: {resp.text[:500]}")
-                continue
-            data = resp.json()
-            if "error" in data:
-                print(f"[jupiter] swap error from {ep}: {data['error']}")
-                continue
-            return data
-        except Exception as exc:
-            print(f"[jupiter] swap exception ({ep}): {type(exc).__name__}: {exc}")
-            continue
-    return None
+    ds: dict[str, int] = {"maxBps": dynamic_slippage_max_bps}
+    if min_dynamic_slippage_bps is not None:
+        ds["minBps"] = min_dynamic_slippage_bps
+    body["dynamicSlippage"] = ds
+    try:
+        await _LIMITER.acquire()
+        resp = await _CLIENT.post(
+            f"{PUBLIC_JUPITER}/swap",
+            json=body,
+            headers={"Content-Type": "application/json"},
+            timeout=httpx.Timeout(connect=1.5, read=4.0, write=3.0, pool=0.5),
+        )
+        if not resp.is_success:
+            print(f"[jupiter] swap HTTP {resp.status_code} from {PUBLIC_JUPITER}: {resp.text[:500]}")
+            return None
+        data = resp.json()
+        if "error" in data:
+            print(f"[jupiter] swap error from {PUBLIC_JUPITER}: {data['error']}")
+            return None
+        return data
+    except Exception as exc:
+        print(f"[jupiter] swap exception ({PUBLIC_JUPITER}): {type(exc).__name__}: {exc}")
+        return None

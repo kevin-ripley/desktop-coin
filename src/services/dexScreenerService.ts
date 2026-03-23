@@ -20,6 +20,11 @@ import type { EngineFeatures } from '../engine/types';
 const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens/';
 const DEXSCREENER_SEARCH_URL = 'https://api.dexscreener.com/latest/dex/search?q=';
 
+// Session-level liquidity cache for RAPID_LP_WITHDRAWAL detection.
+// Stores the liquidity observed per mint and when it was last seen.
+// If liquidity drops >40% from a reading taken 30+ min ago, the flag fires.
+const _liqCache = new Map<string, { liq: number; ts: number }>();
+
 interface DexPairFull {
   chainId: string;
   dexId: string;
@@ -177,6 +182,23 @@ export async function enrichFeaturesFromDex(
     ? (pair.boosts?.active ?? 0) > 0
     : feats.dexBoostActive;
 
+  // RAPID_LP_WITHDRAWAL: compare current liquidity against a session-cached prior reading.
+  // Only fires when we have a reading that is ≥30 min old and liquidity dropped >40%.
+  const currentLiq = pair?.liquidity?.usd ?? 0;
+  let liquidityRemovedPct24h = feats.liquidityRemovedPct24h;
+  if (currentLiq > 0) {
+    const cached = _liqCache.get(mintAddress);
+    const now = Date.now();
+    if (cached && now - cached.ts >= 30 * 60 * 1000 && cached.liq > 0) {
+      const deltaPct = ((currentLiq - cached.liq) / cached.liq) * 100;
+      if (deltaPct < -40) {
+        liquidityRemovedPct24h = Math.abs(deltaPct);
+      }
+    }
+    // Update cache unconditionally so the reading age is accurate
+    _liqCache.set(mintAddress, { liq: currentLiq, ts: now });
+  }
+
   // priorLaunchMaxMcap: highest MC seen in prior launches with the same symbol
   const priorLaunchMaxMcap =
     priorMcap > 0 ? priorMcap : feats.priorLaunchMaxMcap;
@@ -240,6 +262,7 @@ export async function enrichFeaturesFromDex(
     marketCapUsd,
     holderCount,
     dexBoostActive,
+    liquidityRemovedPct24h,
     priorLaunchMaxMcap,
     priceChangeM5,
     priceChangeH1,

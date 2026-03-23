@@ -21,14 +21,14 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Target, Play, Square, RefreshCw, TrendingUp,
+  Target, Play, Square, RefreshCw, TrendingUp, Send,
   Activity, AlertTriangle, Shield, Zap, BarChart2, Clock, Eye,
 } from 'lucide-react';
 import {
-  DEFAULT_SNIPER_CONFIG, TEST_SNIPER_CONFIG,
-  startSniper, stopSniper, resetSniper,
+  DEFAULT_SNIPER_CONFIG, TEST_SNIPER_CONFIG, MATURE_SNIPER_CONFIG, DEBUG_SNIPER_CONFIG,
+  startSniper, stopSniper, resetSniper, sweepSniperProfits, closeAllPositions,
   getSniperStatus, pushSniperCandidates, getSniperLogs,
-  type SniperConfig, type SniperStatus,
+  type SniperConfig, type SniperStatus, type SweepResult, type CloseAllResult,
   type SniperLogEntry, type SniperStrategy,
   type SniperCandidate,
 } from '../services/sniperApiService';
@@ -116,6 +116,8 @@ function logLevelBadge(level: string) {
 }
 
 function strategyBadge(s: string) {
+  if (s === 'mature')
+    return <span className="px-1.5 py-0.5 text-xs bg-amber-900/40 text-amber-300 border border-amber-800 rounded">MATURE</span>;
   return s === 'survivor'
     ? <span className="px-1.5 py-0.5 text-xs bg-blue-900/40 text-blue-300 border border-blue-800 rounded">SURVIVOR</span>
     : <span className="px-1.5 py-0.5 text-xs bg-purple-900/40 text-purple-300 border border-purple-800 rounded">PRE-GRAD</span>;
@@ -141,8 +143,10 @@ function coinToCandidate(coin: Coin): SniperCandidate | null {
     liquidity_usd:    coin.liquidityUsd   ?? 0,
     age_seconds:      ageSec,
     risk_score:       coin.quickRiskScore ?? 100,
-    mint_revoked:     coin.mintRevoked    ?? false,
-    has_socials:      !!(coin.twitter || coin.telegram || coin.website),
+    mint_revoked:       coin.mintRevoked    ?? false,
+    // true only when Helius enrichment explicitly set the field (undefined = never checked)
+    mint_revoked_known: coin.mintRevoked !== undefined && coin.mintRevoked !== null,
+    has_socials:        !!(coin.twitter || coin.telegram || coin.website),
     lp_locked:        coin.isGraduated    ?? false,
     dev_hold_pct:     coin.devHold >= 0   ? coin.devHold : 0,
     price_change_5m:  coin.priceChangeM5  ?? 0,
@@ -169,6 +173,11 @@ const STRATEGY_INFO: Record<SniperStrategy, { label: string; description: string
     description: 'Run Survivor and Pre-Graduation simultaneously. Fills positions faster.',
     color:       'emerald',
   },
+  mature: {
+    label:       'Mature Momentum',
+    description: 'Buy coins ≥20min old, MC $20k–$500k, h1 vol ≥$10k. Proven survivors with sustained activity.',
+    color:       'amber',
+  },
 };
 
 // ── Main Component ───────────────────────────────────────────────────────────
@@ -182,6 +191,10 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
   const [showOfflineBanner, setShowOfflineBanner] = useState(false);
   const [logFilter, setLogFilter] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
   const [activeTab, setActiveTab] = useState<'positions' | 'trades' | 'logs'>('positions');
+  const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
+  const [sweeping, setSweeping] = useState(false);
+  const [closeAllResult, setCloseAllResult] = useState<CloseAllResult | null>(null);
+  const [closingAll, setClosingAll] = useState(false);
   // Keep a ref to latest coins so the push interval always reads fresh data
   const coinsRef = useRef<Coin[]>(coins);
   useEffect(() => { coinsRef.current = coins; }, [coins]);
@@ -242,6 +255,11 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
     if (res?.ok) await pollStatus();
   }, [config, pollStatus]);
 
+  const handleDebugStart = useCallback(async () => {
+    const res = await startSniper(DEBUG_SNIPER_CONFIG);
+    if (res?.ok) await pollStatus();
+  }, [pollStatus]);
+
   const handleStop = useCallback(async () => {
     await stopSniper();
     await pollStatus();
@@ -252,10 +270,28 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
     await pollStatus();
   }, [pollStatus]);
 
+  const handleSweep = useCallback(async () => {
+    setSweeping(true);
+    setSweepResult(null);
+    const res = await sweepSniperProfits();
+    setSweepResult(res);
+    setSweeping(false);
+  }, []);
+
+  const handleCloseAll = useCallback(async () => {
+    setClosingAll(true);
+    setCloseAllResult(null);
+    const res = await closeAllPositions();
+    setCloseAllResult(res);
+    setClosingAll(false);
+    await pollStatus();
+  }, [pollStatus]);
+
   // ── Derived state ──────────────────────────────────────────────────────────
 
   const isRunning       = status?.is_running ?? false;
   const isSimulation    = status?.is_simulation ?? true;
+  const isDebugMode     = !!(status?.config as Record<string, unknown> | null | undefined)?.bypass_filters;
   const stats           = status?.stats;
   const openPositions   = status?.open_positions ?? [];
   const closedTrades    = status?.closed_trades  ?? [];
@@ -280,10 +316,18 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
       )}
 
       {/* ── Simulation Notice ─────────────────────────────────────────────── */}
-      {isSimulation && isRunning && (
+      {isSimulation && isRunning && !isDebugMode && (
         <div className="flex items-center gap-2 px-3 py-2 bg-yellow-900/20 border border-yellow-800 rounded text-yellow-300 text-sm">
           <Shield className="w-4 h-4 flex-shrink-0" />
           Paper trading mode — real price feeds, no real SOL spent. Set <code className="mx-1 px-1 bg-yellow-900/30 rounded">VITE_TRADING_MODE=LIVE</code> for real execution.
+        </div>
+      )}
+
+      {/* ── Debug Mode Banner ─────────────────────────────────────────────── */}
+      {isDebugMode && isRunning && (
+        <div className="flex items-center gap-2 px-3 py-2 bg-amber-900/30 border border-amber-700 rounded text-amber-300 text-sm font-medium">
+          <Zap className="w-4 h-4 flex-shrink-0" />
+          DEBUG MODE — all entry filters bypassed. Buys any token with a price. Position size: 0.01 SOL. Stop to return to normal.
         </div>
       )}
 
@@ -305,13 +349,23 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
 
         <div className="flex items-center gap-2">
           {!isRunning ? (
-            <button
-              onClick={handleStart}
-              disabled={!backendOnline}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
-            >
-              <Play className="w-3.5 h-3.5" /> Start
-            </button>
+            <>
+              <button
+                onClick={handleStart}
+                disabled={!backendOnline}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
+              >
+                <Play className="w-3.5 h-3.5" /> Start
+              </button>
+              <button
+                onClick={handleDebugStart}
+                disabled={!backendOnline}
+                title="Bypass all filters — buys any token with a price. Use to verify TP/SL mechanics only."
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-600 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
+              >
+                <Zap className="w-3.5 h-3.5" /> Debug Buy
+              </button>
+            </>
           ) : (
             <button
               onClick={handleStop}
@@ -321,14 +375,79 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
             </button>
           )}
           <button
+            onClick={handleCloseAll}
+            disabled={closingAll || !backendOnline || openPositions.length === 0}
+            title="Close all open positions immediately"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-orange-700 hover:bg-orange-600 disabled:bg-gray-800 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
+          >
+            <Square className="w-3.5 h-3.5" /> {closingAll ? 'Closing…' : `Close All (${openPositions.length})`}
+          </button>
+          <button
             onClick={handleReset}
             disabled={isRunning}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:cursor-not-allowed text-gray-300 rounded text-sm"
           >
             <RefreshCw className="w-3.5 h-3.5" /> Reset
           </button>
+          <button
+            onClick={handleSweep}
+            disabled={isRunning || sweeping || !backendOnline}
+            title="Transfer bot wallet balance (above 0.1 SOL reserve) to CUMULITIVE_WALLET"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-violet-700 hover:bg-violet-600 disabled:bg-gray-800 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
+          >
+            <Send className="w-3.5 h-3.5" /> {sweeping ? 'Sweeping…' : 'Sweep'}
+          </button>
         </div>
       </div>
+
+      {/* ── Sweep Result Banner ───────────────────────────────────────────── */}
+      {sweepResult && (
+        <div className={`flex items-center gap-2 px-3 py-2 rounded text-sm ${
+          sweepResult.ok
+            ? 'bg-emerald-900/30 border border-emerald-700 text-emerald-300'
+            : 'bg-red-900/30 border border-red-700 text-red-300'
+        }`}>
+          {sweepResult.ok ? (
+            <>
+              <Send className="w-4 h-4 flex-shrink-0" />
+              Swept {sweepResult.swept_sol} SOL to {sweepResult.cumulative_wallet.slice(0, 8)}…
+              {sweepResult.tx_sig && (
+                <a href={`https://solscan.io/tx/${sweepResult.tx_sig}`} target="_blank" rel="noopener noreferrer"
+                   className="ml-1 underline hover:text-emerald-200">View on Solscan</a>
+              )}
+            </>
+          ) : (
+            <>
+              <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+              Sweep failed: {sweepResult.error}
+            </>
+          )}
+          <button onClick={() => setSweepResult(null)} className="ml-auto hover:text-white">✕</button>
+        </div>
+      )}
+
+      {/* ── Close All Result Banner ──────────────────────────────────────── */}
+      {closeAllResult && (
+        <div className={`flex items-center gap-2 px-3 py-2 rounded text-sm ${
+          closeAllResult.ok
+            ? 'bg-emerald-900/30 border border-emerald-700 text-emerald-300'
+            : 'bg-orange-900/30 border border-orange-700 text-orange-300'
+        }`}>
+          <Square className="w-4 h-4 flex-shrink-0" />
+          Closed {closeAllResult.closed} position{closeAllResult.closed !== 1 ? 's' : ''}
+          {closeAllResult.failed > 0 && ` (${closeAllResult.failed} failed)`}
+          {closeAllResult.trades.length > 0 && (
+            <span className="ml-2 font-mono">
+              {closeAllResult.trades.map(t => (
+                <span key={t.symbol} className={`mr-2 ${t.pnl_sol >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                  {t.symbol} {t.pnl_sol >= 0 ? '+' : ''}{t.pnl_sol.toFixed(4)} SOL ({t.pnl_pct >= 0 ? '+' : ''}{t.pnl_pct.toFixed(1)}%)
+                </span>
+              ))}
+            </span>
+          )}
+          <button onClick={() => setCloseAllResult(null)} className="ml-auto hover:text-white">✕</button>
+        </div>
+      )}
 
       {/* ── Row 1: Config + Stats ──────────────────────────────────────────── */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
@@ -341,7 +460,18 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
             </h3>
             {/* Test Mode toggle */}
             <button
-              onClick={() => setConfig(isRunning ? config : config.mc_min_usd <= 1_500 ? DEFAULT_SNIPER_CONFIG : TEST_SNIPER_CONFIG)}
+              onClick={() => {
+                if (isRunning) return;
+                const isTestActive = config.mc_min_usd <= 1_500;
+                if (isTestActive) {
+                  // Restore normal defaults for the current strategy
+                  const base = config.strategy === 'mature' ? MATURE_SNIPER_CONFIG : DEFAULT_SNIPER_CONFIG;
+                  setConfig(c => ({ ...base, strategy: c.strategy }));
+                } else {
+                  // Apply loose test filters, keep current strategy
+                  setConfig(c => ({ ...TEST_SNIPER_CONFIG, strategy: c.strategy }));
+                }
+              }}
               disabled={isRunning}
               className={`px-2 py-0.5 text-xs rounded border transition-colors disabled:opacity-40 ${
                 config.mc_min_usd <= 1_500
@@ -357,19 +487,51 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
           {/* Strategy selector */}
           <div className="mb-3">
             <label className="block text-gray-400 text-xs mb-1">Strategy</label>
-            <div className="flex gap-2">
-              {(['survivor', 'pregrad', 'both'] as SniperStrategy[]).map(s => (
+            <div className="flex gap-2 flex-wrap">
+              {(['survivor', 'pregrad', 'both', 'mature'] as SniperStrategy[]).map(s => (
                 <button
                   key={s}
-                  onClick={() => setConfig(c => ({ ...c, strategy: s }))}
+                  onClick={() => {
+                    if (s === 'mature') {
+                      setConfig(c => ({
+                        ...c,
+                        strategy:          'mature',
+                        mc_min_usd:        MATURE_SNIPER_CONFIG.mc_min_usd,
+                        mc_max_usd:        MATURE_SNIPER_CONFIG.mc_max_usd,
+                        min_age_seconds:   MATURE_SNIPER_CONFIG.min_age_seconds,
+                        max_age_seconds:   MATURE_SNIPER_CONFIG.max_age_seconds,
+                        min_volume_h1_usd: MATURE_SNIPER_CONFIG.min_volume_h1_usd,
+                        min_holder_count:  MATURE_SNIPER_CONFIG.min_holder_count,
+                        max_risk_score:    MATURE_SNIPER_CONFIG.max_risk_score,
+                        min_buy_pressure:  MATURE_SNIPER_CONFIG.min_buy_pressure,
+                      }));
+                    } else if (s === 'survivor') {
+                      setConfig(c => ({
+                        ...c,
+                        strategy:          'survivor',
+                        mc_min_usd:        DEFAULT_SNIPER_CONFIG.mc_min_usd,
+                        mc_max_usd:        DEFAULT_SNIPER_CONFIG.mc_max_usd,
+                        min_age_seconds:   DEFAULT_SNIPER_CONFIG.min_age_seconds,
+                        max_age_seconds:   DEFAULT_SNIPER_CONFIG.max_age_seconds,
+                        min_volume_h1_usd: DEFAULT_SNIPER_CONFIG.min_volume_h1_usd,
+                        min_holder_count:  DEFAULT_SNIPER_CONFIG.min_holder_count,
+                        max_risk_score:    DEFAULT_SNIPER_CONFIG.max_risk_score,
+                        min_buy_pressure:  DEFAULT_SNIPER_CONFIG.min_buy_pressure,
+                      }));
+                    } else {
+                      setConfig(c => ({ ...c, strategy: s }));
+                    }
+                  }}
                   disabled={isRunning}
                   className={`flex-1 py-1 text-xs rounded border transition-colors ${
                     config.strategy === s
-                      ? 'bg-emerald-700 border-emerald-600 text-white'
+                      ? s === 'mature'
+                        ? 'bg-amber-700 border-amber-600 text-white'
+                        : 'bg-emerald-700 border-emerald-600 text-white'
                       : 'bg-gray-700/40 border-gray-600 text-gray-400 hover:border-gray-500'
                   } disabled:opacity-50`}
                 >
-                  {s === 'survivor' ? 'Survivor' : s === 'pregrad' ? 'Pre-Grad' : 'Both'}
+                  {s === 'survivor' ? 'Survivor' : s === 'pregrad' ? 'Pre-Grad' : s === 'both' ? 'Both' : 'Mature'}
                 </button>
               ))}
             </div>
@@ -492,6 +654,18 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
                 className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
               />
             </div>
+            {config.strategy === 'mature' && (
+              <div className="col-span-2">
+                <label className="block text-gray-400 text-xs mb-1">Min h1 Volume ($)</label>
+                <input
+                  type="number" min={0} step={1000}
+                  value={config.min_volume_h1_usd}
+                  onChange={e => setConfig(c => ({ ...c, min_volume_h1_usd: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+                />
+              </div>
+            )}
           </div>
 
           {/* Require revoked mint toggle */}
@@ -516,6 +690,7 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
           <div className="bg-gray-800/60 border border-gray-700 rounded-lg p-3">
             <div className="text-gray-400 text-xs mb-1 flex items-center gap-1"><Activity className="w-3 h-3" /> Cycles</div>
             <div className="text-white text-xl font-mono">{status?.cycle_count ?? 0}</div>
+            <div className="text-gray-500 text-xs">{(status?.candidate_count ?? 0) + (status?.autonomous_count ?? 0)} candidates ({status?.autonomous_count ?? 0} auto)</div>
             <div className="text-gray-500 text-xs">Candidates: {status?.candidate_count ?? 0}</div>
           </div>
 
@@ -544,6 +719,46 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
             <div className="text-gray-500 text-xs">of {config.max_positions} slots</div>
           </div>
         </div>
+
+        {/* Strategy Analytics Row */}
+        {status?.analytics && Object.keys(status.analytics.by_strategy).length > 0 && (
+          <div className="xl:col-span-3 bg-gray-800/40 border border-gray-700 rounded-lg p-3">
+            <div className="text-gray-400 text-xs font-medium mb-2 flex items-center gap-1">
+              <BarChart2 className="w-3 h-3" /> Strategy Performance
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {Object.entries(status.analytics.by_strategy).map(([strategy, s]) => (
+                <div key={strategy} className="bg-gray-900/50 rounded p-2">
+                  <div className="text-gray-300 text-xs font-medium capitalize mb-1">{strategy}</div>
+                  <div className={`text-sm font-mono ${s.win_rate !== null && s.win_rate >= 0.5 ? 'text-green-400' : 'text-red-400'}`}>
+                    {s.win_rate !== null ? `${(s.win_rate * 100).toFixed(0)}% WR` : '—'}
+                  </div>
+                  <div className="text-gray-500 text-xs">{s.trades} trades</div>
+                  {s.avg_pnl_pct !== null && (
+                    <div className={`text-xs font-mono ${s.avg_pnl_pct >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+                      avg {s.avg_pnl_pct >= 0 ? '+' : ''}{s.avg_pnl_pct.toFixed(1)}%
+                    </div>
+                  )}
+                </div>
+              ))}
+              {/* Exit reason summary */}
+              {Object.entries(status.analytics.by_exit_reason).map(([reason, s]) => (
+                <div key={reason} className="bg-gray-900/50 rounded p-2">
+                  <div className="text-gray-300 text-xs font-medium capitalize mb-1">{reason.replace('_', ' ')}</div>
+                  <div className="text-gray-400 text-sm font-mono">{s.trades}×</div>
+                  {s.avg_pnl_pct !== null && (
+                    <div className={`text-xs font-mono ${s.avg_pnl_pct >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+                      avg {s.avg_pnl_pct >= 0 ? '+' : ''}{s.avg_pnl_pct.toFixed(1)}%
+                    </div>
+                  )}
+                  {s.avg_hold_min !== null && (
+                    <div className="text-gray-500 text-xs">{s.avg_hold_min.toFixed(0)}min avg</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* ── Row 2: Tabs (Positions / Trades / Logs) ───────────────────────── */}
@@ -575,47 +790,80 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
                 No open positions. {isRunning ? 'Scanning for entries…' : 'Start the sniper to begin.'}
               </div>
             ) : (
-              <div className="space-y-2">
-                {openPositions.map(pos => {
-                  const holdMs   = Date.now() - pos.entry_ts;
-                  const holdMin  = Math.floor(holdMs / 60000);
-                  const holdSec  = Math.floor((holdMs % 60000) / 1000);
+              <>
+                {/* ── Unrealised P&L summary ──────────────────────────── */}
+                {(() => {
+                  const totalPnlSol = openPositions.reduce((s, p) => s + (p.pnl_sol ?? 0), 0);
                   return (
-                    <div key={pos.id} className="bg-gray-900/60 border border-gray-600 rounded p-3">
-                      <div className="flex items-center justify-between mb-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-white font-medium">{pos.symbol}</span>
-                          {strategyBadge(pos.strategy)}
-                          {pos.tp_hit && (
-                            <span className="px-1.5 py-0.5 text-xs bg-yellow-900/40 text-yellow-300 border border-yellow-800 rounded">MOONBAG</span>
-                          )}
-                        </div>
-                        <span className="text-gray-400 text-xs flex items-center gap-1">
-                          <Clock className="w-3 h-3" /> {holdMin}m {holdSec}s
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-2 text-xs">
-                        <div>
-                          <span className="text-gray-500">Entry MC</span>
-                          <div className="text-gray-300">{fmtMc(pos.entry_mc_usd)}</div>
-                        </div>
-                        <div>
-                          <span className="text-gray-500">Entry Price</span>
-                          <div className="text-gray-300">${pos.entry_price_usd.toFixed(8)}</div>
-                        </div>
-                        <div>
-                          <span className="text-gray-500">SOL In</span>
-                          <div className="text-gray-300">{pos.entry_sol.toFixed(3)}</div>
-                        </div>
-                        <div>
-                          <span className="text-gray-500">Tokens</span>
-                          <div className="text-gray-300">{pos.tokens_held.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
-                        </div>
-                      </div>
+                    <div className={`flex items-center justify-between px-3 py-2 mb-2 rounded text-sm font-mono ${
+                      totalPnlSol >= 0
+                        ? 'bg-green-900/20 border border-green-800 text-green-300'
+                        : 'bg-red-900/20 border border-red-800 text-red-300'
+                    }`}>
+                      <span>Unrealised P&L ({openPositions.length} position{openPositions.length !== 1 ? 's' : ''})</span>
+                      <span className="font-bold">
+                        {totalPnlSol >= 0 ? '+' : ''}{totalPnlSol.toFixed(4)} SOL
+                      </span>
                     </div>
                   );
-                })}
-              </div>
+                })()}
+                <div className="space-y-2">
+                  {openPositions.map(pos => {
+                    const holdMs   = Date.now() - pos.entry_ts;
+                    const holdMin  = Math.floor(holdMs / 60000);
+                    const holdSec  = Math.floor((holdMs % 60000) / 1000);
+                    const pnlPct   = pos.pnl_pct ?? 0;
+                    const pnlSol   = pos.pnl_sol ?? 0;
+                    const pnlColor = pnlPct >= 0 ? 'text-green-400' : 'text-red-400';
+                    return (
+                      <div key={pos.id} className="bg-gray-900/60 border border-gray-600 rounded p-3">
+                        <div className="flex items-center justify-between mb-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-white font-medium">{pos.symbol}</span>
+                            {strategyBadge(pos.strategy)}
+                            {pos.tp_hit && (
+                              <span className="px-1.5 py-0.5 text-xs bg-yellow-900/40 text-yellow-300 border border-yellow-800 rounded">MOONBAG</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className={`font-mono font-bold text-sm ${pnlColor}`}>
+                              {pnlPct >= 0 ? '+' : ''}{pnlPct.toFixed(1)}%
+                            </span>
+                            <span className={`font-mono text-xs ${pnlColor}`}>
+                              {pnlSol >= 0 ? '+' : ''}{pnlSol.toFixed(4)} SOL
+                            </span>
+                            <span className="text-gray-400 text-xs flex items-center gap-1">
+                              <Clock className="w-3 h-3" /> {holdMin}m {holdSec}s
+                            </span>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-5 gap-2 text-xs">
+                          <div>
+                            <span className="text-gray-500">Entry MC</span>
+                            <div className="text-gray-300">{fmtMc(pos.entry_mc_usd)}</div>
+                          </div>
+                          <div>
+                            <span className="text-gray-500">Entry Price</span>
+                            <div className="text-gray-300">${pos.entry_price_usd.toFixed(8)}</div>
+                          </div>
+                          <div>
+                            <span className="text-gray-500">Current Price</span>
+                            <div className={pnlColor}>${pos.current_price_usd.toFixed(8)}</div>
+                          </div>
+                          <div>
+                            <span className="text-gray-500">SOL In</span>
+                            <div className="text-gray-300">{pos.entry_sol.toFixed(3)}</div>
+                          </div>
+                          <div>
+                            <span className="text-gray-500">Tokens</span>
+                            <div className="text-gray-300">{pos.tokens_held.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </div>
         )}
@@ -720,6 +968,10 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
           <div>
             <span className="text-purple-400 font-medium">PRE-GRAD:</span> MC $52k-$65k · Score &lt;45 ·
             Dev hold &lt;20% · Liq &gt;$15k · h1 vol &gt;$5k · h1 price +5% · LP not yet locked
+          </div>
+          <div className="sm:col-span-2">
+            <span className="text-amber-400 font-medium">MATURE:</span> Age ≥20min · MC $20k-$500k · h1 vol ≥${(config.min_volume_h1_usd / 1000).toFixed(0)}k ·
+            Score &lt;{config.max_risk_score} · Bot vol &lt;{Math.round(config.max_bot_ratio * 100)}% · ≥50 holders · Liq &gt;$5k · h1 price &gt;-30%
           </div>
         </div>
         <div className="mt-1.5 text-xs text-gray-600">

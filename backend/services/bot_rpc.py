@@ -19,8 +19,8 @@ import httpx
 
 # Shared client — reuses connections to the Solana RPC endpoint
 _RPC_CLIENT = httpx.AsyncClient(
-    timeout=httpx.Timeout(connect=2.0, read=8.0, write=4.0, pool=1.0),
-    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+    timeout=httpx.Timeout(connect=1.5, read=4.0, write=3.0, pool=0.5),
+    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
 )
 
 
@@ -120,7 +120,7 @@ async def send_transaction(signed_tx_bytes: bytes) -> tuple[Optional[str], Optio
 
 async def confirm_signature(
     signature: str,
-    timeout_secs: float = 30.0,
+    timeout_secs: float = 15.0,
 ) -> tuple[bool, bool]:
     """
     Poll until the signature is confirmed/finalized or the timeout elapses.
@@ -130,10 +130,13 @@ async def confirm_signature(
       (False, False)  — transaction confirmed but FAILED on-chain (slippage, etc.)
                         Tokens are NOT held — safe to continue trading
       (False, True)   — timeout: transaction state unknown, tokens MAY be held
-                        Bot should stop for manual inspection
+
+    Polling starts fast (400ms) and backs off to 1s after the first 5 polls.
+    Solana block time is ~400ms — most transactions confirm within 2-4 seconds.
     """
     import asyncio
     deadline = time.monotonic() + timeout_secs
+    poll_count = 0
     while time.monotonic() < deadline:
         result = await _rpc("getSignatureStatuses", [
             [signature],
@@ -146,7 +149,48 @@ async def confirm_signature(
                 on_chain_err = st.get("err")
                 if on_chain_err:
                     print(f"[bot_rpc] tx {signature[:16]}… confirmed but FAILED: {on_chain_err}")
-                    return False, False   # failed on-chain — no tokens held
-                return True, False        # success
-        await asyncio.sleep(1.5)
-    return False, True  # timed out — state unknown
+                    return False, False
+                return True, False
+        poll_count += 1
+        # Fast initial polls (400ms), back off to 1s after 5 polls
+        await asyncio.sleep(0.4 if poll_count <= 5 else 1.0)
+
+    # ── Final check with transaction history search ──────────────────────
+    result = await _rpc("getSignatureStatuses", [
+        [signature],
+        {"searchTransactionHistory": True},
+    ])
+    if result:
+        statuses = result.get("result", {}).get("value", [None])
+        st = statuses[0] if statuses else None
+        if st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+            on_chain_err = st.get("err")
+            if on_chain_err:
+                print(f"[bot_rpc] tx {signature[:16]}… found in history but FAILED: {on_chain_err}")
+                return False, False
+            print(f"[bot_rpc] tx {signature[:16]}… found in history — confirmed OK (late)")
+            return True, False
+
+    return False, True  # truly timed out — state unknown
+
+
+async def get_token_balance(owner_pubkey: str, token_mint: str) -> Optional[int]:
+    """
+    Return the token balance (in base units) for the given owner and mint.
+    Returns 0 if the account doesn't exist, None on RPC error.
+    """
+    result = await _rpc("getTokenAccountsByOwner", [
+        owner_pubkey,
+        {"mint": token_mint},
+        {"encoding": "jsonParsed"},
+    ])
+    if result is None:
+        return None
+    accounts = (result.get("result") or {}).get("value") or []
+    total = 0
+    for acc in accounts:
+        info = (acc.get("account", {}).get("data", {})
+                .get("parsed", {}).get("info", {}))
+        amt = info.get("tokenAmount", {}).get("amount", "0")
+        total += int(amt)
+    return total

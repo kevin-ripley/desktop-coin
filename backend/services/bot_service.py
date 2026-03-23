@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from solders.hash import Hash
@@ -38,6 +40,8 @@ from solders.transaction import Transaction as LegacyTransaction
 from solders.transaction import VersionedTransaction
 
 from .bot_keypair import get_keypair, get_public_key_str
+from ..db.database import SessionLocal
+from ..db.models import SpreadObservation as _SOModel
 from .bot_jupiter import (
     get_jupiter_quote, get_swap_transaction,
     get_quote_for_dex, RAYDIUM_DEXES, ORCA_DEXES,
@@ -130,6 +134,32 @@ _total_profit = 0
 # which filters one-cycle blips caused by momentary price spikes.
 _spread_streak: dict[str, int] = {}
 _SPREAD_MIN_CYCLES = 2   # require 2 back-to-back profitable scans before executing
+_STREAK_CACHE_PATH = Path(os.getenv("MODEL_DIR", "./models")) / "spread_streak.json"
+_STREAK_CACHE_MAX_AGE_SEC = 600  # only restore streaks if file is < 10 min old
+
+
+def _save_streak_cache() -> None:
+    """Serialize _spread_streak to JSON file. No-op when streak is empty."""
+    if not _spread_streak:
+        return
+    try:
+        _STREAK_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _STREAK_CACHE_PATH.write_text(json.dumps(_spread_streak))
+    except Exception as exc:
+        _log("WARN", f"Failed to save spread streaks: {exc}")
+
+
+def _load_streak_cache() -> None:
+    """Restore _spread_streak from JSON file if it is recent enough."""
+    try:
+        if _STREAK_CACHE_PATH.exists():
+            age_sec = time.time() - _STREAK_CACHE_PATH.stat().st_mtime
+            if age_sec <= _STREAK_CACHE_MAX_AGE_SEC:
+                restored = json.loads(_STREAK_CACHE_PATH.read_text())
+                _spread_streak.update(restored)
+                _log("DEBUG", f"Restored {len(restored)} spread streak(s) from cache ({age_sec:.0f}s old)")
+    except Exception as exc:
+        _log("WARN", f"Failed to restore spread streaks: {exc}")
 
 
 # ── Diagnostic log buffer ──────────────────────────────────────────────────
@@ -158,6 +188,33 @@ def _log(level: str, msg: str, data: Optional[dict] = None) -> None:
 def get_logs(limit: int = 200) -> list[dict]:
     """Return the most recent `limit` log entries, newest first."""
     return list(reversed(_LOG_BUFFER[-limit:]))
+
+
+# ── Spread observation persistence (7B) ────────────────────────────────────
+
+
+def _persist_spread_obs_sync(mint: str, spread_pct: float, net_pct: float, was_executed: bool) -> None:
+    """Write a single SpreadObservation row. Runs in thread-pool executor."""
+    db = SessionLocal()
+    try:
+        db.add(_SOModel(
+            mint         = mint,
+            observed_at  = int(time.time() * 1000),
+            spread_pct   = spread_pct,
+            net_pct      = net_pct,
+            was_executed = int(was_executed),
+        ))
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        _log("DEBUG", f"SpreadObservation persist failed (non-fatal): {exc}")
+    finally:
+        db.close()
+
+
+async def _persist_spread_obs(mint: str, spread_pct: float, net_pct: float, was_executed: bool) -> None:
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, _persist_spread_obs_sync, mint, spread_pct, net_pct, was_executed)
 
 
 # ── Public state accessor ──────────────────────────────────────────────────
@@ -522,6 +579,8 @@ async def _crossdex_scan(config: BotConfig, live: bool, keypair: Any, pubkey_str
             del _spread_streak[mint]
     for r in profitable:
         _spread_streak[r["mint"]] = _spread_streak.get(r["mint"], 0) + 1
+        # Log every profitable observation for trend analysis (fire-and-forget)
+        asyncio.create_task(_persist_spread_obs(r["mint"], r["spread_pct"], r["net_pct"], was_executed=False))
 
     # Only execute when a spread has been confirmed for _SPREAD_MIN_CYCLES in a row
     ready = [r for r in profitable if _spread_streak.get(r["mint"], 0) >= _SPREAD_MIN_CYCLES]
@@ -544,6 +603,10 @@ async def _crossdex_scan(config: BotConfig, live: bool, keypair: Any, pubkey_str
         "streak":         _spread_streak.get(ready[0]["mint"], 0),
         "fee_drag_pct":   round(fee_drag_pct, 4),
     })
+    # Mark the best spread as executed in the observation log
+    asyncio.create_task(_persist_spread_obs(
+        ready[0]["mint"], ready[0]["spread_pct"], ready[0]["net_pct"], was_executed=True,
+    ))
     profitable = ready   # only attempt execution on confirmed-persistent spreads
 
     # ── Best spread — confirm sell route + exact lamport profit ───────────
@@ -759,24 +822,67 @@ async def _crossdex_scan(config: BotConfig, live: bool, keypair: Any, pubkey_str
             _state.error = "Buy leg timed out — check wallet manually"
             _stop_internal("Buy leg timeout — manual inspection required")
         else:
-            # On-chain failure (slippage, price moved, etc.) — no tokens held, safe to continue.
-            # Reset the spread streak so this token is not retried on the next cycle —
-            # an on-chain failure means the pool moved; re-queuing it immediately just
-            # burns another 55k lamports on a quote that will fail again.
-            _spread_streak.pop(token_mint, None)
-            _log("WARN", f"Buy leg failed on-chain (slippage/price moved) — skipping, no tokens held", {
-                "signature":    buy_sig,
-                "solscan":      f"https://solscan.io/tx/{buy_sig}",
-                "streak_reset": token_mint[:8],
+            # On-chain failure (slippage, price moved, etc.) — no tokens held, safe to retry once.
+            _log("WARN", "Buy leg failed on-chain (slippage) — attempting immediate requote", {
+                "signature": buy_sig,
+                "solscan":   f"https://solscan.io/tx/{buy_sig}",
             })
-            rt.update({"status": "failed", "end_ms": int(time.time() * 1000),
-                       "forward_tx_sig": buy_sig})
-            _state.round_trips = ([rt] + _state.round_trips)[:100]
-            _state.current_round_trip_id = None
-            _state.consecutive_errors   += 1
-            _state.error                 = "Buy leg failed on-chain — slippage exceeded"
-            _state.phase                 = "idle"
-        return
+
+            retry_succeeded = False
+            try:
+                buy_dexes = RAYDIUM_DEXES if cheaper_dex == "raydium" else ORCA_DEXES
+                retry_buy_q, retry_sell_q = await asyncio.gather(
+                    get_quote_for_dex(SOL_MINT, token_mint, amount_raw, config.slippage_bps, list(buy_dexes)),
+                    get_quote_for_dex(token_mint, SOL_MINT, max_out, config.slippage_bps, list(sell_dexes)),
+                )
+                if retry_buy_q and retry_sell_q:
+                    retry_rev_out = int(retry_sell_q["outAmount"])
+                    retry_net_lam = retry_rev_out - amount_raw - (priority_fee * 2 + 10_000)
+                    _log("DEBUG", "Retry requote result", {
+                        "retry_net_lam": retry_net_lam,
+                        "threshold":     config.min_profit_lamports,
+                    })
+                    if retry_net_lam > 0 and retry_net_lam >= config.min_profit_lamports:
+                        # Gate passed — attempt one more execution
+                        retry_swap = await get_swap_transaction(
+                            retry_buy_q, pubkey_str, exec_slippage_bps, priority_fee,
+                        )
+                        if retry_swap:
+                            retry_signed = _sign_versioned_tx(retry_swap["swapTransaction"], keypair)
+                            if retry_signed:
+                                retry_sig, _ = await send_transaction(retry_signed)
+                                if retry_sig:
+                                    _log("INFO", "Retry buy submitted — confirming", {"sig": retry_sig})
+                                    retry_ok, retry_timed_out = await confirm_signature(retry_sig)
+                                    if retry_timed_out:
+                                        _log("ERROR", "Retry buy TIMED OUT — stopping bot", {"sig": retry_sig})
+                                        _state.error = "Retry buy timed out — manual inspection required"
+                                        _stop_internal("Retry timeout — manual inspection required")
+                                        return
+                                    if retry_ok:
+                                        _log("INFO", "Retry buy CONFIRMED ✓ — proceeding to sell leg", {"sig": retry_sig})
+                                        # Hand off to sell leg by rewriting the variables in scope
+                                        buy_sig     = retry_sig
+                                        max_out     = int(retry_buy_q["outAmount"])
+                                        buy_confirmed = True   # type: ignore[assignment]
+                                        retry_succeeded = True
+                                    else:
+                                        _log("WARN", "Retry buy also failed on-chain — giving up")
+            except Exception as retry_exc:
+                _log("WARN", f"Retry attempt raised exception: {retry_exc}")
+
+            if not retry_succeeded:
+                _spread_streak.pop(token_mint, None)
+                rt.update({"status": "failed", "end_ms": int(time.time() * 1000),
+                           "forward_tx_sig": buy_sig})
+                _state.round_trips           = ([rt] + _state.round_trips)[:100]
+                _state.current_round_trip_id = None
+                _state.consecutive_errors   += 1
+                _state.error                 = "Buy leg failed on-chain — slippage exceeded"
+                _state.phase                 = "idle"
+                return
+
+            # retry_succeeded=True — fall through to sell leg (buy_sig and max_out updated above)
 
     _log("INFO", f"Buy leg CONFIRMED ✓", {
         "signature": buy_sig,
@@ -1270,6 +1376,12 @@ async def start_bot(config_dict: dict) -> dict:
         "pubkey":          pubkey_str,
     })
 
+    # Restore spread streaks if the cache file is recent enough
+    try:
+        _load_streak_cache()
+    except Exception as exc:
+        _log("WARN", f"Failed to restore spread streaks: {exc}")
+
     _task = asyncio.create_task(_run_bot(config))
     return {"ok": True}
 
@@ -1285,6 +1397,9 @@ async def stop_bot() -> dict:
             await _task
         except (asyncio.CancelledError, Exception):
             pass
+
+    # Persist spread streaks so they survive a restart (valid for 10 min)
+    _save_streak_cache()
 
     # Sweep any profit to the cumulative wallet (no-op in simulation mode)
     sweep = await sweep_profit_to_cumulative()

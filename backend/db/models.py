@@ -6,6 +6,87 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .database import Base
 
 
+class SniperPosition(Base):
+    """Open sniper paper-trading position — persisted across backend restarts."""
+
+    __tablename__ = "sniper_positions"
+
+    id: Mapped[str]   = mapped_column(String, primary_key=True)
+    mint: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    symbol: Mapped[str]   = mapped_column(String, nullable=False, default="?")
+    strategy: Mapped[str] = mapped_column(String, nullable=False)
+
+    entry_price_usd: Mapped[float] = mapped_column(Float, nullable=False)
+    entry_mc_usd:    Mapped[float] = mapped_column(Float, nullable=False)
+    entry_sol:       Mapped[float] = mapped_column(Float, nullable=False)
+    entry_ts:        Mapped[int]   = mapped_column(BigInteger, nullable=False)
+
+    tokens_held:     Mapped[float] = mapped_column(Float, nullable=False)
+    peak_price_usd:  Mapped[float] = mapped_column(Float, nullable=False)
+    tp_hit:          Mapped[int]   = mapped_column(Integer, nullable=False, default=0)
+    moonbag_tokens:  Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    risk_score:      Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+    def __repr__(self) -> str:
+        return f"<SniperPosition id={self.id!r} mint={self.mint[:8]!r} strategy={self.strategy!r}>"
+
+
+class SniperTrade(Base):
+    """Closed sniper trade — persisted for history and AI learning."""
+
+    __tablename__ = "sniper_trades"
+
+    id: Mapped[str]   = mapped_column(String, primary_key=True)
+    mint: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    symbol: Mapped[str]   = mapped_column(String, nullable=False, default="?")
+    strategy: Mapped[str] = mapped_column(String, nullable=False)
+
+    entry_price_usd: Mapped[float] = mapped_column(Float, nullable=False)
+    exit_price_usd:  Mapped[float] = mapped_column(Float, nullable=False)
+    entry_mc_usd:    Mapped[float] = mapped_column(Float, nullable=False)
+    exit_mc_usd:     Mapped[float] = mapped_column(Float, nullable=False)
+    entry_sol:       Mapped[float] = mapped_column(Float, nullable=False)
+    exit_sol:        Mapped[float] = mapped_column(Float, nullable=False)
+    pnl_sol:         Mapped[float] = mapped_column(Float, nullable=False)
+    pnl_pct:         Mapped[float] = mapped_column(Float, nullable=False)
+    exit_reason:     Mapped[str]   = mapped_column(String, nullable=False)
+    entry_ts:        Mapped[int]   = mapped_column(BigInteger, nullable=False)
+    exit_ts:         Mapped[int]   = mapped_column(BigInteger, nullable=False)
+    simulated:       Mapped[int]   = mapped_column(Integer, nullable=False, default=1)
+    risk_score:      Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+    __table_args__ = (
+        Index("ix_sniper_trades_exit_ts", "exit_ts"),
+    )
+
+    def __repr__(self) -> str:
+        return f"<SniperTrade id={self.id!r} pnl_pct={self.pnl_pct:.1f}%>"
+
+
+class SpreadObservation(Base):
+    """Per-mint spread observation logged by the Jupiter bot each scan cycle.
+
+    Used to identify tokens with recurring spread windows and tune strategy.
+    Pruned to 7 days on startup.
+    """
+
+    __tablename__ = "spread_observations"
+
+    id: Mapped[int]   = mapped_column(Integer, primary_key=True, autoincrement=True)
+    mint: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    observed_at: Mapped[int]   = mapped_column(BigInteger, nullable=False)   # unix ms
+    spread_pct:  Mapped[float] = mapped_column(Float, nullable=False)
+    net_pct:     Mapped[float] = mapped_column(Float, nullable=False)
+    was_executed: Mapped[int]  = mapped_column(Integer, nullable=False, default=0)
+
+    __table_args__ = (
+        Index("ix_spread_observations_mint_ts", "mint", "observed_at"),
+    )
+
+    def __repr__(self) -> str:
+        return f"<SpreadObservation mint={self.mint[:8]!r} spread={self.spread_pct:.3f}%>"
+
+
 class TrainingEntry(Base):
     """Persistent record of every coin analysis + its eventual outcome."""
 

@@ -17,7 +17,7 @@ const BACKEND_BASE = 'http://localhost:8000';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
-export type SniperStrategy = 'survivor' | 'pregrad' | 'both';
+export type SniperStrategy = 'survivor' | 'pregrad' | 'both' | 'mature';
 
 export interface SniperConfig {
   strategy:            SniperStrategy;
@@ -36,22 +36,32 @@ export interface SniperConfig {
   mc_max_usd:          number;    // maximum MC to consider ($)
   min_age_seconds:     number;    // minimum token age in seconds
   max_age_seconds:     number;    // maximum token age in seconds
-  min_buy_pressure:    number;    // minimum buy ratio (0-1)
+  min_buy_pressure:      number;   // minimum buy ratio (0-1)
+  min_volume_h1_usd:     number;   // minimum h1 volume in USD (mature strategy)
+  daily_loss_limit_sol?:   number;  // stop bot if session loses this much SOL (negative)
+  price_check_interval_ms?: number; // ms between TP/SL checks (0 = disable TP/SL)
+  price_check_duration_ms?: number; // auto-sell after this many ms regardless of P&L (0 = use strategy timeout)
+  sell_slippage_pct?:      number;  // sell slippage as decimal (0.25 = 25%)
+  bypass_filters:          boolean; // skip all entry filters — debug/testing only
+  enable_moonbag?:         boolean; // default true; false = TP sells 100% (no moonbag)
 }
 
 export interface SniperPosition {
-  id:              string;
-  mint:            string;
-  symbol:          string;
-  strategy:        string;
-  entry_price_usd: number;
-  entry_mc_usd:    number;
-  entry_sol:       number;
-  entry_ts:        number;
-  tokens_held:     number;
-  peak_price_usd:  number;
-  tp_hit:          boolean;
-  moonbag_tokens:  number;
+  id:                string;
+  mint:              string;
+  symbol:            string;
+  strategy:          string;
+  entry_price_usd:   number;
+  entry_mc_usd:      number;
+  entry_sol:         number;
+  entry_ts:          number;
+  tokens_held:       number;
+  peak_price_usd:    number;
+  tp_hit:            boolean;
+  moonbag_tokens:    number;
+  current_price_usd: number;
+  pnl_pct:           number;
+  pnl_sol:           number;
 }
 
 export interface SniperTrade {
@@ -74,11 +84,28 @@ export interface SniperTrade {
 }
 
 export interface SniperStats {
-  total_trades:  number;
-  wins:          number;
-  losses:        number;
-  win_rate:      number;
-  total_pnl_sol: number;
+  total_trades:    number;
+  wins:            number;
+  losses:          number;
+  win_rate:        number;
+  total_pnl_sol:   number;
+  session_pnl_sol: number;
+}
+
+export interface StrategyBreakdown {
+  trades:       number;
+  wins:         number;
+  losses:       number;
+  win_rate:     number | null;
+  avg_pnl_pct:  number | null;
+  avg_hold_min: number | null;
+}
+
+export interface SniperAnalytics {
+  by_strategy:    Record<string, StrategyBreakdown>;
+  by_exit_reason: Record<string, StrategyBreakdown>;
+  best_trades:    SniperTrade[];
+  worst_trades:   SniperTrade[];
 }
 
 export interface SniperStatus {
@@ -92,7 +119,9 @@ export interface SniperStatus {
   open_positions:     SniperPosition[];
   closed_trades:      SniperTrade[];
   candidate_count:    number;
+  autonomous_count:   number;
   stats:              SniperStats;
+  analytics:          SniperAnalytics;
 }
 
 export interface SniperLogEntry {
@@ -116,8 +145,9 @@ export interface SniperCandidate {
   liquidity_usd:    number;
   age_seconds:      number;
   risk_score:       number;
-  mint_revoked:     boolean;
-  has_socials:      boolean;
+  mint_revoked:       boolean;
+  mint_revoked_known: boolean;   // true only when Helius confirmed the status
+  has_socials:        boolean;
   lp_locked:        boolean;
   dev_hold_pct:     number;
   price_change_5m:  number;
@@ -131,7 +161,7 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   strategy:            'survivor',
   position_sol:        0.10,
   stop_loss_pct:       0.15,
-  take_profit_pct:     0.50,
+  take_profit_pct:     0.35,
   max_positions:       5,
   max_bot_ratio:       0.70,
   min_holder_count:    30,
@@ -144,6 +174,41 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   min_age_seconds:     90,
   max_age_seconds:     480,
   min_buy_pressure:    0.45,
+  min_volume_h1_usd:   10_000,
+  bypass_filters:      false,
+};
+
+/** Debug config — bypasses heavy filters, applies lightweight sanity gates.
+ *  TP/SL calibrated for real pump.fun slippage (~20% round-trip drag).
+ *  Buy: 0.005 SOL, slippage 15-40%. Sell slippage: 25%.
+ *  Auto-sell after 10 min if neither TP nor SL hit. */
+export const DEBUG_SNIPER_CONFIG: SniperConfig = {
+  ...DEFAULT_SNIPER_CONFIG,
+  bypass_filters:          true,
+  position_sol:            0.005,  // 0.005 SOL per trade
+  max_positions:           3,
+  stop_loss_pct:           0.12,   // 12% mid-price SL → ~22% actual loss after sell slippage
+  take_profit_pct:         0.60,   // 60% mid-price TP → ~38% net after drag
+  daily_loss_limit_sol:    -0.10,
+  enable_moonbag:          false,
+  price_check_interval_ms: 3_000,  // check TP/SL every 3s
+  price_check_duration_ms: 600_000, // auto-sell after 10 min if no TP/SL
+  sell_slippage_pct:       0.25,   // 25% sell slippage
+};
+
+/** Mature momentum config — coins ≥20min old, MC ≥$20k, h1 vol ≥$10k. */
+export const MATURE_SNIPER_CONFIG: SniperConfig = {
+  ...DEFAULT_SNIPER_CONFIG,
+  strategy:            'mature',
+  mc_min_usd:          20_000,
+  mc_max_usd:          500_000,
+  min_age_seconds:     1_200,    // 20 minutes
+  max_age_seconds:     86_400,   // 24h — no real upper cap
+  min_volume_h1_usd:   10_000,
+  min_holder_count:    50,
+  min_liquidity_usd:   5_000,
+  max_risk_score:      60,       // slightly looser — proven survivor
+  min_buy_pressure:    0.40,
 };
 
 /** Loose config for paper testing — passes nearly all tokens through. */
@@ -159,6 +224,8 @@ export const TEST_SNIPER_CONFIG: SniperConfig = {
   min_age_seconds:      0,
   max_age_seconds:      86_400,   // 24h
   min_buy_pressure:     0.0,
+  min_volume_h1_usd:    0,
+  bypass_filters:       false,
 };
 
 // ── API helpers ────────────────────────────────────────────────────────────
@@ -249,6 +316,50 @@ export async function getSniperTrades(limit = 100, strategy?: string): Promise<S
 export async function getSniperLogs(limit = 200): Promise<SniperLogEntry[]> {
   const res = await _get<{ logs: SniperLogEntry[] }>('/api/sniper/logs', { limit });
   return res?.logs ?? [];
+}
+
+/** Fetch per-strategy and per-exit-reason performance analytics. */
+export async function getSniperAnalytics(): Promise<SniperAnalytics | null> {
+  return _get<SniperAnalytics>('/api/sniper/analytics');
+}
+
+export interface SweepResult {
+  ok:                boolean;
+  swept_sol:         number;
+  tx_sig:            string | null;
+  cumulative_wallet: string;
+  error:             string | null;
+}
+
+export interface CloseAllResult {
+  ok:      boolean;
+  closed:  number;
+  failed:  number;
+  trades:  { symbol: string; pnl_sol: number; pnl_pct: number }[];
+}
+
+/** Close all open positions immediately (live sell or paper sell). */
+export async function closeAllPositions(): Promise<CloseAllResult | null> {
+  return _post<CloseAllResult>('/api/sniper/close-all');
+}
+
+export interface SellTokenResult {
+  ok:            boolean;
+  mint:          string;
+  tokens_sold?:  number;
+  sol_received?: number;
+  tx_sig?:       string;
+  error?:        string;
+}
+
+/** Sell all of a specific token from the bot wallet by mint address. */
+export async function sellTokenByMint(mint: string): Promise<SellTokenResult | null> {
+  return _post<SellTokenResult>('/api/sniper/sell-token', { mint });
+}
+
+/** Transfer withdrawable balance (above 0.1 SOL reserve) from bot wallet to CUMULITIVE_WALLET. */
+export async function sweepSniperProfits(): Promise<SweepResult | null> {
+  return _post<SweepResult>('/api/sniper/sweep');
 }
 
 /** Check if the sniper backend is reachable. */

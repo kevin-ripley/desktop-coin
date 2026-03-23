@@ -391,6 +391,43 @@ describe('DEV_EXIT_SIGNAL', () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// HIGH_VOLATILITY_1H
+// ═══════════════════════════════════════════════════════════════════════════════
+
+describe('HIGH_VOLATILITY_1H', () => {
+  it('fires when volatility1h exceeds 60%', () => {
+    expect(flagCodes({ ...clean(), volatility1h: 65 })).toContain('HIGH_VOLATILITY_1H');
+  });
+
+  it('does NOT fire at exactly 60 (boundary — strictly greater than)', () => {
+    expect(flagCodes({ ...clean(), volatility1h: 60 })).not.toContain('HIGH_VOLATILITY_1H');
+  });
+
+  it('does NOT fire when volatility1h is 0 (constant price)', () => {
+    expect(flagCodes({ ...clean(), volatility1h: 0 })).not.toContain('HIGH_VOLATILITY_1H');
+  });
+
+  it('does NOT fire when volatility1h is null', () => {
+    expect(flagCodes({ ...clean(), volatility1h: null })).not.toContain('HIGH_VOLATILITY_1H');
+  });
+
+  it('fires when volatility1h is 100', () => {
+    expect(flagCodes({ ...clean(), volatility1h: 100 })).toContain('HIGH_VOLATILITY_1H');
+  });
+
+  it('has medium severity', () => {
+    const flags = applyRugHeuristics({ ...clean(), volatility1h: 80 });
+    expect(flags.find(f => f.code === 'HIGH_VOLATILITY_1H')?.severity).toBe('medium');
+  });
+
+  it('includes the formatted value in detail text', () => {
+    const flags = applyRugHeuristics({ ...clean(), volatility1h: 73.456 });
+    const flag = flags.find(f => f.code === 'HIGH_VOLATILITY_1H');
+    expect(flag?.details).toContain('73.5');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // CLEAN TOKEN PRODUCES ZERO FLAGS
 // ═══════════════════════════════════════════════════════════════════════════════
 

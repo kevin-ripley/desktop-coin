@@ -401,3 +401,81 @@ describe('coinToFeatures', () => {
     expect(f.devExitScore).toBeNull();
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// coinToFeatures — volatility1h computation
+// ═══════════════════════════════════════════════════════════════════════════════
+
+describe('coinToFeatures — volatility1h', () => {
+  function makeCoinWithPrices(prices: number[]): Coin {
+    return {
+      id: 1,
+      address: 'mint123',
+      name: 'TestCoin',
+      symbol: 'TEST',
+      age: 10,
+      mc: 30_000,
+      volume5m: 1_000,
+      price: 0.00001,
+      holders: 0,
+      devHold: -1,
+      top10: -1,
+      bundlePct: -1,
+      sniperHold: -1,
+      isBundled: false,
+      image: '',
+      priceHistory: prices.map((price, i) => ({ time: String(i), price })),
+      isGraduated: false,
+      raydiumPool: null,
+      twitter: null,
+      telegram: null,
+      website: null,
+      replyCount: 0,
+      isKingOfHill: false,
+      vSolReserves: 5000,
+      vTokenReserves: 900_000_000,
+    };
+  }
+
+  it('returns null for fewer than 5 price points', () => {
+    expect(coinToFeatures(makeCoinWithPrices([])).volatility1h).toBeNull();
+    expect(coinToFeatures(makeCoinWithPrices([1, 2, 3])).volatility1h).toBeNull();
+    expect(coinToFeatures(makeCoinWithPrices([1, 2, 3, 4])).volatility1h).toBeNull();
+  });
+
+  it('returns a number (not null) for 5 or more price points', () => {
+    const f = coinToFeatures(makeCoinWithPrices([1, 1.1, 1.2, 1.15, 1.3]));
+    expect(f.volatility1h).not.toBeNull();
+    expect(typeof f.volatility1h).toBe('number');
+  });
+
+  it('returns 0 for constant prices (no variance)', () => {
+    const f = coinToFeatures(makeCoinWithPrices([5, 5, 5, 5, 5, 5]));
+    expect(f.volatility1h).toBe(0);
+  });
+
+  it('returns a positive value for volatile prices', () => {
+    const f = coinToFeatures(makeCoinWithPrices([1, 2, 0.5, 3, 0.8, 4]));
+    expect(f.volatility1h).toBeGreaterThan(0);
+  });
+
+  it('uses only the last 12 prices from a longer array', () => {
+    // First 8 prices are constant (no variance), last 5 are highly volatile
+    const stable   = [10, 10, 10, 10, 10, 10, 10, 10];
+    const volatile_ = [10, 20, 5, 30, 8];  // 5 points — will be the last 5 of 13
+    const allPrices = [...stable, ...volatile_];
+    const f = coinToFeatures(makeCoinWithPrices(allPrices));
+    // Volatile tail pushes volatility above 0
+    expect(f.volatility1h).toBeGreaterThan(0);
+
+    // By contrast, only the 8 stable prices (< 12) → still non-null because total ≥ 5
+    const fStable = coinToFeatures(makeCoinWithPrices(stable));
+    expect(fStable.volatility1h).toBe(0);
+  });
+
+  it('filters out zero prices before computing (prevents log(0))', () => {
+    // Two valid prices at start, rest are zeros — fewer than 5 valid → null
+    const f = coinToFeatures(makeCoinWithPrices([1, 2, 0, 0, 0, 0]));
+    expect(f.volatility1h).toBeNull();
+  });
+});

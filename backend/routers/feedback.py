@@ -10,11 +10,12 @@ GET  /api/feedback         — list all entries (optional ?outcome= filter)
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
+import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,30 @@ from ..schemas.feedback import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# ── Auto-retrain debounce ─────────────────────────────────────────────────
+# Trigger a retrain 60 s after any new labeled outcome is stored.
+# Debounced so rapid imports don't fire multiple retrains in parallel.
+
+_RETRAIN_DEBOUNCE_SEC: float = 60.0
+_last_retrain_trigger: float = 0.0
+
+
+async def _debounced_retrain() -> None:
+    """Sleep 60 s, then retrain if no newer trigger has fired."""
+    global _last_retrain_trigger
+    triggered_at = _last_retrain_trigger
+    await asyncio.sleep(_RETRAIN_DEBOUNCE_SEC)
+    # If another trigger arrived during the sleep, skip — it will handle retraining
+    if _last_retrain_trigger != triggered_at:
+        return
+    try:
+        from ..services import trainer as _trainer
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, _trainer.train)
+        logger.info("[auto-retrain] Model retrained after labeled outcome was stored")
+    except Exception as exc:
+        logger.warning("[auto-retrain] Retrain failed: %s", exc)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -110,11 +135,13 @@ def _upsert_entry(
 
 
 @router.post("/feedback", response_model=FeedbackResponseSchema, status_code=200)
-def upsert_single(
+async def upsert_single(
     entry: FeedbackEntrySchema,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> FeedbackResponseSchema:
     """Upsert a single labeled entry."""
+    global _last_retrain_trigger
     try:
         _, is_new = _upsert_entry(db, entry)
         db.commit()
@@ -122,6 +149,11 @@ def upsert_single(
         db.rollback()
         logger.exception("Failed to upsert feedback entry %s", entry.mint_address)
         raise HTTPException(status_code=500, detail=f"Database error: {exc}") from exc
+
+    # Schedule a debounced retrain whenever a real outcome label is stored
+    if entry.outcome and entry.outcome not in ("unknown", ""):
+        _last_retrain_trigger = time.time()
+        background_tasks.add_task(_debounced_retrain)
 
     return FeedbackResponseSchema(
         stored=1 if is_new else 0,

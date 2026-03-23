@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..db.database import get_db
+from ..db.models import SpreadObservation
 from ..services import bot_service
 from ..services.bot_service import get_logs
 from ..services.bot_keypair import get_public_key_str
@@ -192,6 +193,45 @@ async def update_targets(req: UpdateTargetsRequest) -> dict:
     The pump.fun feed calls this to push the top-volume tokens each scan cycle.
     """
     return bot_service.update_targets(req.mints)
+
+
+# ── Spread history endpoint (7B) ────────────────────────────────────────────
+
+@router.get("/spread-history")
+def spread_history(
+    mint:  Optional[str] = None,
+    hours: int = 24,
+    limit: int = 500,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return recent SpreadObservation rows, optionally filtered by mint and time window."""
+    import time as _time
+    if hours < 1 or hours > 168:
+        raise HTTPException(status_code=400, detail="hours must be 1–168")
+    if limit > 2000:
+        raise HTTPException(status_code=400, detail="limit max 2000")
+
+    cutoff_ms = int(_time.time() * 1000) - (hours * 3_600_000)
+    q = db.query(SpreadObservation).filter(SpreadObservation.observed_at >= cutoff_ms)
+    if mint:
+        q = q.filter(SpreadObservation.mint == mint)
+    rows = q.order_by(SpreadObservation.observed_at.desc()).limit(limit).all()
+
+    return {
+        "count": len(rows),
+        "hours": hours,
+        "observations": [
+            {
+                "id":           row.id,
+                "mint":         row.mint,
+                "observed_at":  row.observed_at,
+                "spread_pct":   row.spread_pct,
+                "net_pct":      row.net_pct,
+                "was_executed": bool(row.was_executed),
+            }
+            for row in rows
+        ],
+    }
 
 
 # ── Paper trade persistence endpoints ──────────────────────────────────────
