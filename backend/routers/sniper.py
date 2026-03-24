@@ -53,6 +53,11 @@ class StartSniperRequest(BaseModel):
     sell_slippage_pct:       float = 0.25
     bypass_filters:          bool  = False
     enable_moonbag:          bool  = True
+    # Snipe mode settings (active when bypass_filters=True)
+    snipe_priority_fee_lam:  int   = 200_000
+    snipe_slippage_bps:      int   = 1500
+    use_jito:                bool  = True
+    snipe_safety_strict:     bool  = False
 
 
 class CandidateSchema(BaseModel):
@@ -88,6 +93,9 @@ class UpdateCandidatesRequest(BaseModel):
 @router.get("/status")
 async def sniper_status() -> dict:
     """Return full sniper state: running status, open positions, stats."""
+    # Refresh position prices from DexScreener before returning state.
+    # This ensures P&L is current even when the bot loop isn't running.
+    await sniper_service.refresh_position_prices()
     return sniper_service.get_state()
 
 
@@ -170,6 +178,12 @@ class SellTokenRequest(BaseModel):
 async def sell_token(req: SellTokenRequest) -> dict:
     """Sell all of a specific token from the bot wallet."""
     return await sniper_service.sell_token_by_mint(req.mint)
+
+
+@router.post("/sync-wallet")
+async def sync_wallet() -> dict:
+    """Scan bot wallet on-chain holdings and reconcile with tracked positions."""
+    return await sniper_service.sync_wallet_positions()
 
 
 @router.post("/sweep")

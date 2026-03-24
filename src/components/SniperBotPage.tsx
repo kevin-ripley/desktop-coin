@@ -28,6 +28,7 @@ import {
   DEFAULT_SNIPER_CONFIG, TEST_SNIPER_CONFIG, MATURE_SNIPER_CONFIG, DEBUG_SNIPER_CONFIG,
   startSniper, stopSniper, resetSniper, sweepSniperProfits, closeAllPositions,
   getSniperStatus, pushSniperCandidates, getSniperLogs,
+  sellTokenByMint, syncWalletPositions,
   type SniperConfig, type SniperStatus, type SweepResult, type CloseAllResult,
   type SniperLogEntry, type SniperStrategy,
   type SniperCandidate,
@@ -195,6 +196,8 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
   const [sweeping, setSweeping] = useState(false);
   const [closeAllResult, setCloseAllResult] = useState<CloseAllResult | null>(null);
   const [closingAll, setClosingAll] = useState(false);
+  const [sellingMint, setSellingMint] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
   // Keep a ref to latest coins so the push interval always reads fresh data
   const coinsRef = useRef<Coin[]>(coins);
   useEffect(() => { coinsRef.current = coins; }, [coins]);
@@ -278,6 +281,28 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
     setSweeping(false);
   }, []);
 
+  const handleSellToken = useCallback(async (mint: string) => {
+    setSellingMint(mint);
+    const res = await sellTokenByMint(mint);
+    if (res?.ok) {
+      await pollStatus();
+    } else if (res?.error) {
+      // Show error briefly via console — position may still be removed
+      console.warn(`[Sell] ${res.error}`);
+      await pollStatus();  // refresh even on failure (position may have been cleaned up)
+    }
+    setSellingMint(null);
+  }, [pollStatus]);
+
+  const handleSyncWallet = useCallback(async () => {
+    setSyncing(true);
+    const res = await syncWalletPositions();
+    if (res?.ok) {
+      await pollStatus();
+    }
+    setSyncing(false);
+  }, [pollStatus]);
+
   const handleCloseAll = useCallback(async () => {
     setClosingAll(true);
     setCloseAllResult(null);
@@ -325,9 +350,9 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
 
       {/* ── Debug Mode Banner ─────────────────────────────────────────────── */}
       {isDebugMode && isRunning && (
-        <div className="flex items-center gap-2 px-3 py-2 bg-amber-900/30 border border-amber-700 rounded text-amber-300 text-sm font-medium">
-          <Zap className="w-4 h-4 flex-shrink-0" />
-          DEBUG MODE — all entry filters bypassed. Buys any token with a price. Position size: 0.01 SOL. Stop to return to normal.
+        <div className="flex items-center gap-2 px-3 py-2 bg-purple-900/30 border border-purple-700 rounded text-purple-300 text-sm font-medium">
+          <Zap className="w-4 h-4 flex-shrink-0 animate-pulse" />
+          SNIPE MODE — Ultra-fast token sniping active. 12-point safety scoring, Jito bundles, dynamic priority fees. Target: &lt;500ms detection-to-submission.
         </div>
       )}
 
@@ -360,10 +385,10 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
               <button
                 onClick={handleDebugStart}
                 disabled={!backendOnline}
-                title="Bypass all filters — buys any token with a price. Use to verify TP/SL mechanics only."
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-600 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
+                title="Ultra-fast snipe mode — detects new tokens via pump.fun feed, runs 12-point safety check, executes via Jito bundles in <500ms."
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-700 hover:bg-purple-600 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded text-sm font-medium"
               >
-                <Zap className="w-3.5 h-3.5" /> Debug Buy
+                <Zap className="w-3.5 h-3.5 animate-pulse" /> Snipe
               </button>
             </>
           ) : (
@@ -682,6 +707,57 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
               Require revoked mint authority (honeypot protection)
             </label>
           </div>
+
+          {/* ── Snipe Mode Settings ─────────────────────────────────────── */}
+          <div className="mt-3 pt-3 border-t border-gray-700">
+            <div className="text-purple-400 text-xs font-medium mb-2">Snipe Mode Settings</div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-gray-400 text-xs mb-1">Priority Fee (lam)</label>
+                <input
+                  type="number" min={50000} max={500000} step={50000}
+                  value={config.snipe_priority_fee_lam ?? 200000}
+                  onChange={e => setConfig(c => ({ ...c, snipe_priority_fee_lam: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="block text-gray-400 text-xs mb-1">Slippage (bps)</label>
+                <input
+                  type="number" min={500} max={5000} step={100}
+                  value={config.snipe_slippage_bps ?? 1500}
+                  onChange={e => setConfig(c => ({ ...c, snipe_slippage_bps: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-4 mt-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  id="use_jito"
+                  checked={config.use_jito ?? true}
+                  onChange={e => setConfig(c => ({ ...c, use_jito: e.target.checked }))}
+                  disabled={isRunning}
+                  className="accent-purple-500"
+                />
+                <label htmlFor="use_jito" className="text-gray-400 text-xs cursor-pointer">Jito bundles</label>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  id="snipe_strict"
+                  checked={config.snipe_safety_strict ?? false}
+                  onChange={e => setConfig(c => ({ ...c, snipe_safety_strict: e.target.checked }))}
+                  disabled={isRunning}
+                  className="accent-purple-500"
+                />
+                <label htmlFor="snipe_strict" className="text-gray-400 text-xs cursor-pointer">Strict safety</label>
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Stats Cards */}
@@ -785,9 +861,24 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
         {/* ── Open Positions ──────────────────────────────────────────── */}
         {activeTab === 'positions' && (
           <div className="p-3">
+            {/* ── Sync Wallet Button ─────────────────────────────────── */}
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-gray-400 text-xs">
+                {openPositions.length} tracked position{openPositions.length !== 1 ? 's' : ''}
+              </span>
+              <button
+                onClick={handleSyncWallet}
+                disabled={syncing}
+                title="Scan bot wallet on-chain and sync positions with actual token holdings"
+                className="flex items-center gap-1.5 px-2.5 py-1 bg-blue-800 hover:bg-blue-700 disabled:bg-gray-700 disabled:cursor-wait text-white rounded text-xs font-medium"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Syncing…' : 'Sync Wallet'}
+              </button>
+            </div>
             {openPositions.length === 0 ? (
               <div className="text-gray-500 text-sm text-center py-6">
-                No open positions. {isRunning ? 'Scanning for entries…' : 'Start the sniper to begin.'}
+                No open positions. {isRunning ? 'Scanning for entries…' : 'Click "Sync Wallet" to detect tokens in the bot wallet.'}
               </div>
             ) : (
               <>
@@ -835,6 +926,14 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
                             <span className="text-gray-400 text-xs flex items-center gap-1">
                               <Clock className="w-3 h-3" /> {holdMin}m {holdSec}s
                             </span>
+                            <button
+                              onClick={() => handleSellToken(pos.mint)}
+                              disabled={sellingMint === pos.mint}
+                              title={`Sell all ${pos.symbol} tokens via Jupiter`}
+                              className="flex items-center gap-1 px-2 py-0.5 bg-red-800 hover:bg-red-700 disabled:bg-gray-700 disabled:cursor-wait text-white rounded text-xs font-medium"
+                            >
+                              {sellingMint === pos.mint ? '…' : 'Sell'}
+                            </button>
                           </div>
                         </div>
                         <div className="grid grid-cols-5 gap-2 text-xs">
@@ -852,12 +951,15 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
                           </div>
                           <div>
                             <span className="text-gray-500">SOL In</span>
-                            <div className="text-gray-300">{pos.entry_sol.toFixed(3)}</div>
+                            <div className="text-gray-300">{pos.entry_sol > 0 ? pos.entry_sol.toFixed(3) : '—'}</div>
                           </div>
                           <div>
                             <span className="text-gray-500">Tokens</span>
                             <div className="text-gray-300">{pos.tokens_held.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
                           </div>
+                          {(pos as Record<string, unknown>).price_stale && (
+                            <div className="col-span-5 text-yellow-600 text-xs mt-1">Price data loading…</div>
+                          )}
                         </div>
                       </div>
                     );

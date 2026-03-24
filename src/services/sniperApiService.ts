@@ -44,6 +44,11 @@ export interface SniperConfig {
   sell_slippage_pct?:      number;  // sell slippage as decimal (0.25 = 25%)
   bypass_filters:          boolean; // skip all entry filters — debug/testing only
   enable_moonbag?:         boolean; // default true; false = TP sells 100% (no moonbag)
+  // Snipe mode settings (active when bypass_filters=true)
+  snipe_priority_fee_lam?: number;  // priority fee in lamports (default 200k)
+  snipe_slippage_bps?:     number;  // max slippage in basis points (default 1500 = 15%)
+  use_jito?:               boolean; // dual submit via Jito + RPC (default true)
+  snipe_safety_strict?:    boolean; // reject on warning flags too (default false)
 }
 
 export interface SniperPosition {
@@ -178,15 +183,16 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   bypass_filters:      false,
 };
 
-/** Debug config — bypasses heavy filters, applies lightweight sanity gates.
+/** Debug/Snipe config — ultra-fast token sniping with 12-point safety scoring.
+ *  Bypasses heavy filters. Uses Jito bundles + dynamic priority fees.
  *  TP/SL calibrated for real pump.fun slippage (~20% round-trip drag).
- *  Buy: 0.005 SOL, slippage 15-40%. Sell slippage: 25%.
+ *  Buy: 0.005 SOL, slippage 15%. Sell slippage: 25%.
  *  Auto-sell after 10 min if neither TP nor SL hit. */
 export const DEBUG_SNIPER_CONFIG: SniperConfig = {
   ...DEFAULT_SNIPER_CONFIG,
   bypass_filters:          true,
   position_sol:            0.005,  // 0.005 SOL per trade
-  max_positions:           3,
+  max_positions:           5,
   stop_loss_pct:           0.12,   // 12% mid-price SL → ~22% actual loss after sell slippage
   take_profit_pct:         0.60,   // 60% mid-price TP → ~38% net after drag
   daily_loss_limit_sol:    -0.10,
@@ -194,6 +200,11 @@ export const DEBUG_SNIPER_CONFIG: SniperConfig = {
   price_check_interval_ms: 3_000,  // check TP/SL every 3s
   price_check_duration_ms: 600_000, // auto-sell after 10 min if no TP/SL
   sell_slippage_pct:       0.25,   // 25% sell slippage
+  // Snipe mode
+  snipe_priority_fee_lam:  200_000, // 200k lamports (dynamic adjustment on top)
+  snipe_slippage_bps:      1500,    // 15% for fresh pump.fun tokens
+  use_jito:                true,    // dual submit: Jito + RPC
+  snipe_safety_strict:     false,   // only reject on hard-kill flags
 };
 
 /** Mature momentum config — coins ≥20min old, MC ≥$20k, h1 vol ≥$10k. */
@@ -355,6 +366,20 @@ export interface SellTokenResult {
 /** Sell all of a specific token from the bot wallet by mint address. */
 export async function sellTokenByMint(mint: string): Promise<SellTokenResult | null> {
   return _post<SellTokenResult>('/api/sniper/sell-token', { mint });
+}
+
+/** Scan bot wallet on-chain holdings and reconcile with tracked positions. */
+export interface SyncWalletResult {
+  ok:       boolean;
+  error?:   string;
+  added:    { mint: string; symbol: string; balance: number; ui_amount: number; price_usd: number }[];
+  removed:  { mint: string; symbol: string; was_tokens: number }[];
+  updated:  { mint: string; symbol: string; old_balance: number; new_balance: number }[];
+  holdings: { mint: string; balance: number; decimals: number; ui_amount: number; tracked: boolean }[];
+}
+
+export async function syncWalletPositions(): Promise<SyncWalletResult | null> {
+  return _post<SyncWalletResult>('/api/sniper/sync-wallet');
 }
 
 /** Transfer withdrawable balance (above 0.1 SOL reserve) from bot wallet to CUMULITIVE_WALLET. */

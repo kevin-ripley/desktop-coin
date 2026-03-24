@@ -194,3 +194,104 @@ async def get_token_balance(owner_pubkey: str, token_mint: str) -> Optional[int]
         amt = info.get("tokenAmount", {}).get("amount", "0")
         total += int(amt)
     return total
+
+
+async def get_all_token_accounts(owner_pubkey: str) -> list[dict]:
+    """
+    Return ALL SPL token accounts for the given wallet.
+    Each entry: {"mint": str, "balance": int, "decimals": int, "ui_amount": float}
+    Only returns accounts with balance > 0.
+    """
+    result = await _rpc("getTokenAccountsByOwner", [
+        owner_pubkey,
+        {"programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"},
+        {"encoding": "jsonParsed"},
+    ])
+    if result is None:
+        return []
+
+    accounts = (result.get("result") or {}).get("value") or []
+    holdings: list[dict] = []
+    for acc in accounts:
+        info = (acc.get("account", {}).get("data", {})
+                .get("parsed", {}).get("info", {}))
+        mint = info.get("mint", "")
+        token_amount = info.get("tokenAmount", {})
+        balance = int(token_amount.get("amount", "0"))
+        decimals = int(token_amount.get("decimals", 0))
+        ui_amount = float(token_amount.get("uiAmount", 0))
+        if balance > 0 and mint:
+            holdings.append({
+                "mint": mint,
+                "balance": balance,
+                "decimals": decimals,
+                "ui_amount": ui_amount,
+            })
+    return holdings
+
+
+# ── Dynamic priority fee ──────────────────────────────────────────────────
+
+_cached_priority_fee: int = 100_000        # default: 100k lamports
+_cached_priority_fee_ts: float = 0.0       # monotonic time of last fetch
+_PRIORITY_FEE_CACHE_TTL_S = 10.0           # refresh every 10 seconds
+
+
+async def get_dynamic_priority_fee(target_percentile: int = 75) -> int:
+    """
+    Query getRecentPrioritizationFees and return the fee at the target percentile,
+    converted to total lamports for a ~200k compute unit transaction.
+
+    Cached for 10 seconds to avoid excessive RPC calls.
+    For sniping: use target_percentile=90 (aggressive).
+    For normal trading: use target_percentile=75.
+
+    Returns clamped to [50_000, 500_000] lamports.
+    Fallback: returns cached/default on RPC failure.
+    """
+    global _cached_priority_fee, _cached_priority_fee_ts
+
+    now = time.monotonic()
+    if now - _cached_priority_fee_ts < _PRIORITY_FEE_CACHE_TTL_S:
+        return _cached_priority_fee
+
+    result = await _rpc("getRecentPrioritizationFees", [])
+    if not result or "result" not in result:
+        return _cached_priority_fee
+
+    entries = result["result"]
+    fees = [e["prioritizationFee"] for e in entries if e.get("prioritizationFee", 0) > 0]
+
+    if not fees:
+        _cached_priority_fee_ts = now
+        return _cached_priority_fee
+
+    fees.sort()
+    idx = min(len(fees) - 1, int(len(fees) * target_percentile / 100))
+
+    # fees are in micro-lamports per compute unit
+    # Convert to total lamports for a ~200k CU transaction:
+    # total_lamports = (micro_lamports_per_cu * 200_000) / 1_000_000
+    fee_per_cu = fees[idx]
+    total_lamports = (fee_per_cu * 200_000) // 1_000_000
+
+    # Clamp to reasonable range
+    total_lamports = max(50_000, min(500_000, total_lamports))
+
+    _cached_priority_fee = total_lamports
+    _cached_priority_fee_ts = now
+    return total_lamports
+
+
+async def get_account_info(pubkey: str, commitment: str = "processed") -> Optional[dict]:
+    """
+    Fetch parsed account info for a mint address.
+    Used by the snipe safety check to read mint/freeze authority status.
+    """
+    result = await _rpc("getAccountInfo", [
+        pubkey,
+        {"encoding": "jsonParsed", "commitment": commitment},
+    ])
+    if result and "result" in result:
+        return result["result"].get("value")
+    return None

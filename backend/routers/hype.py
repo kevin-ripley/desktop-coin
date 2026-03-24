@@ -52,8 +52,8 @@ class OutcomeRequest(BaseModel):
 
 class TradeEvent(BaseModel):
     mint:           str
-    trader_pubkey:  str
-    v_sol_in_curve: float   # current lamports in bonding curve
+    trader_pubkey:  str     = ""
+    v_sol_in_curve: float   = 0.0  # current lamports in bonding curve (0 for graduated tokens)
     ts_ms:          int     = 0
 
 

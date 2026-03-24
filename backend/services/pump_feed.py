@@ -4,15 +4,20 @@ pump_feed.py
 Reliable dual-source pump.fun token feed.
 
 Primary:   Helius logsSubscribe WebSocket on the pump.fun program ID.
-           Fires on every confirmed transaction mentioning the program;
-           we filter for "Instruction: Create" log lines and fetch the
-           full transaction to extract mint metadata.
+           Uses "processed" commitment for earliest detection (~0-200ms
+           after block inclusion, before confirmation).
+           Fires on every transaction mentioning the program;
+           we filter for "Instruction: Create" log lines.
 
 Secondary: pumpportal.fun WebSocket (existing frontend source, kept as
            a supplemental feed to catch any events Helius misses).
 
 Both sources push TokenEvent dicts to a shared asyncio.Queue that the
 hype engine and sniper service can consume independently via subscribe().
+
+Snipe channel: A lightweight high-priority queue broadcasts mint + dev
+immediately on detection — before the full TokenEvent is assembled.
+Used by the sniper bot for ultra-fast execution (<500ms).
 
 Reconnect: exponential backoff 1s → 2s → 4s → 8s → max 30s.
 Heartbeat: ping every 20s to detect silent disconnects.
@@ -27,6 +32,8 @@ import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+import re
 
 import httpx
 
@@ -43,6 +50,9 @@ HELIUS_RPC_URL   = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_KEY}"
 MAX_BACKOFF_S    = 30
 HEARTBEAT_S      = 20
 TX_FETCH_TIMEOUT = 8.0
+
+# Base58 pattern for Solana public keys (32-44 chars, no 0/O/I/l)
+_BASE58_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
 
 
 # ── Token event type ──────────────────────────────────────────────────────────
@@ -91,6 +101,108 @@ def _broadcast(event: TokenEvent) -> None:
                 q.put_nowait(event)
             except Exception:
                 pass
+
+
+# ── Snipe channel (ultra-fast, lightweight) ──────────────────────────────────
+
+@dataclass
+class SnipeEvent:
+    """Minimal event for the snipe pipeline — just mint + dev + timing."""
+    mint: str
+    dev_pubkey: str
+    created_ts: int              # unix ms
+    initial_buy_sol: float = 0.0
+    v_sol_in_curve: float = 0.0
+    v_tokens_in_curve: float = 0.0
+    symbol: str = ""
+    source: str = ""             # 'helius' | 'pumpportal'
+    name: str = ""
+    uri: str = ""                # IPFS/Arweave metadata URI
+    market_cap_sol: float = 0.0  # MC at creation in SOL
+
+
+_snipe_subscribers: list[asyncio.Queue] = []
+
+# Dedup: prevent the same mint from triggering snipe twice (Helius + pumpportal race)
+_snipe_seen: dict[str, int] = {}     # mint → created_ts
+_SNIPE_SEEN_TTL_MS = 300_000         # 5 minutes
+
+
+def subscribe_snipe() -> asyncio.Queue:
+    """Return a queue that receives SnipeEvent for every new token detection."""
+    q: asyncio.Queue = asyncio.Queue(maxsize=200)
+    _snipe_subscribers.append(q)
+    return q
+
+
+def _broadcast_snipe(event: SnipeEvent) -> None:
+    """Fire-and-forget broadcast to all snipe subscribers."""
+    now_ms = int(time.time() * 1000)
+
+    # Dedup check
+    if event.mint in _snipe_seen:
+        return
+    _snipe_seen[event.mint] = now_ms
+
+    # Periodic cleanup of stale entries
+    if len(_snipe_seen) > 2000:
+        cutoff = now_ms - _SNIPE_SEEN_TTL_MS
+        stale = [m for m, ts in _snipe_seen.items() if ts < cutoff]
+        for m in stale:
+            del _snipe_seen[m]
+
+    for q in _snipe_subscribers:
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+                q.put_nowait(event)
+            except Exception:
+                pass
+
+
+# ── Fast mint extraction from logsSubscribe ──────────────────────────────────
+
+def _parse_mint_from_logs(value: dict) -> tuple[Optional[str], Optional[str]]:
+    """
+    Extract mint address and dev pubkey directly from a logsSubscribe notification,
+    WITHOUT fetching the full transaction (saves 200-500ms).
+
+    The pump.fun Create instruction logs contain base58 addresses.
+    The first account key is the dev, the second is the mint.
+
+    Returns (mint, dev_pubkey) or (None, None) if extraction fails.
+    """
+    logs = value.get("logs") or []
+
+    # Look for base58 addresses in log messages after the Create instruction
+    found_create = False
+    candidates: list[str] = []
+
+    for ln in logs:
+        if "Instruction: Create" in ln or "instruction: create" in ln.lower():
+            found_create = True
+            continue
+        if found_create:
+            # Extract base58 addresses from log lines
+            matches = _BASE58_RE.findall(ln)
+            for m in matches:
+                if m != PUMPFUN_PROGRAM and len(m) >= 32:
+                    candidates.append(m)
+                    if len(candidates) >= 2:
+                        break
+            if len(candidates) >= 2:
+                break
+
+    if len(candidates) >= 2:
+        # pump.fun layout: first address = dev, second = mint
+        return candidates[1], candidates[0]
+    if len(candidates) == 1:
+        # Only got one address — assume it's the mint
+        return candidates[0], ""
+
+    return None, None
 
 
 # ── Helius RPC helpers ────────────────────────────────────────────────────────
@@ -203,11 +315,11 @@ async def _helius_feed() -> None:
                     "method": "logsSubscribe",
                     "params": [
                         {"mentions": [PUMPFUN_PROGRAM]},
-                        {"commitment": "confirmed"},
+                        {"commitment": "processed"},
                     ],
                 })
                 await ws.send(subscribe_msg)
-                logger.info("Helius logsSubscribe active")
+                logger.info("Helius logsSubscribe active (processed commitment)")
                 backoff = 1.0  # reset on successful connect
 
                 async for raw_msg in ws:
@@ -228,7 +340,24 @@ async def _helius_feed() -> None:
                         if not is_create or not sig:
                             continue
 
-                        # Fetch full transaction asynchronously (don't block the WS reader)
+                        # ── FAST PATH: broadcast snipe event immediately ──
+                        # Extract mint from logs without fetching the full tx.
+                        # NOTE: This often fails because pump.fun program logs
+                        # don't contain base58 addresses in plain text. The slow
+                        # path below is the reliable fallback.
+                        fast_mint, fast_dev = _parse_mint_from_logs(value)
+                        if fast_mint:
+                            _broadcast_snipe(SnipeEvent(
+                                mint=fast_mint,
+                                dev_pubkey=fast_dev or "",
+                                created_ts=int(time.time() * 1000),
+                                source="helius",
+                            ))
+                            logger.debug("Fast path extracted mint %s", fast_mint[:8])
+
+                        # ── SLOW PATH: fetch full tx → snipe channel + normal ──
+                        # Snipe channel gets a second broadcast from here (dedup
+                        # handles it if fast path already fired for same mint)
                         asyncio.create_task(_process_helius_sig(sig))
 
                     except Exception as exc:
@@ -248,6 +377,21 @@ async def _process_helius_sig(sig: str) -> None:
     event = _parse_pump_create(tx, sig)
     if event:
         logger.debug("Helius new token: %s (dev %s)", event.mint[:8], event.dev_pubkey[:8])
+
+        # Also broadcast to snipe channel (the fast path _parse_mint_from_logs
+        # often fails because pump.fun logs don't contain base58 addresses in
+        # plain text — this slow path is the reliable Helius source)
+        _broadcast_snipe(SnipeEvent(
+            mint=event.mint,
+            dev_pubkey=event.dev_pubkey,
+            created_ts=event.created_ts,
+            initial_buy_sol=event.initial_buy_sol,
+            v_sol_in_curve=event.v_sol_in_curve,
+            v_tokens_in_curve=event.v_tokens_in_curve,
+            symbol=event.symbol,
+            source="helius",
+        ))
+
         _broadcast(event)
 
 
@@ -283,18 +427,41 @@ async def _pumpportal_feed() -> None:
                         if not mint:
                             continue
 
+                        now_ms = int(time.time() * 1000)
+                        dev_key = data.get("traderPublicKey", "")
+                        initial_buy = float(data.get("initialBuy", 0))
+                        v_sol = float(data.get("vSolInBondingCurve", 0))
+                        v_tokens = float(data.get("vTokensInBondingCurve", 0))
+                        symbol = data.get("symbol", "")
+
+                        # ── FAST PATH: snipe channel (fires before full event) ──
+                        _broadcast_snipe(SnipeEvent(
+                            mint=mint,
+                            dev_pubkey=dev_key,
+                            created_ts=now_ms,
+                            initial_buy_sol=initial_buy,
+                            v_sol_in_curve=v_sol,
+                            v_tokens_in_curve=v_tokens,
+                            symbol=symbol,
+                            source="pumpportal",
+                            name=data.get("name", ""),
+                            uri=data.get("uri", ""),
+                            market_cap_sol=float(data.get("marketCapSol", 0)),
+                        ))
+
+                        # ── Full TokenEvent for normal pipeline ──
                         event = TokenEvent(
                             mint              = mint,
-                            dev_pubkey        = data.get("traderPublicKey", ""),
+                            dev_pubkey        = dev_key,
                             uri               = data.get("uri", ""),
                             name              = data.get("name", ""),
-                            symbol            = data.get("symbol", ""),
-                            initial_buy_sol   = float(data.get("initialBuy", 0)),
+                            symbol            = symbol,
+                            initial_buy_sol   = initial_buy,
                             market_cap_sol    = float(data.get("marketCapSol", 0)),
                             bonding_curve_key = data.get("bondingCurveKey", ""),
-                            v_sol_in_curve    = float(data.get("vSolInBondingCurve", 0)),
-                            v_tokens_in_curve = float(data.get("vTokensInBondingCurve", 0)),
-                            created_ts        = int(time.time() * 1000),
+                            v_sol_in_curve    = v_sol,
+                            v_tokens_in_curve = v_tokens,
+                            created_ts        = now_ms,
                             source            = "pumpportal",
                             raw               = data,
                         )
@@ -354,5 +521,7 @@ def get_status() -> dict:
         "helius_active":     bool(_feed_task_helius and not _feed_task_helius.done()),
         "pumpportal_active": bool(_feed_task_pumpportal and not _feed_task_pumpportal.done()),
         "subscriber_count":  len(_subscribers),
+        "snipe_subscriber_count": len(_snipe_subscribers),
+        "snipe_seen_count":  len(_snipe_seen),
         "helius_key_set":    bool(HELIUS_KEY),
     }

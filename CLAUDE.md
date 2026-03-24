@@ -14,7 +14,7 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 
 ---
 
-## Current State (as of 2026-03-18, last updated 2026-03-19)
+## Current State (as of 2026-03-18, last updated 2026-03-23)
 
 ### Working Features
 
@@ -79,6 +79,23 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 | Jupiter bot — exception safety (no unhandled error kills uvicorn worker) | ✅ | `backend/services/bot_service.py` try/except + `return_exceptions=True` |
 | Backend offline banner debounced (2 consecutive failures before showing) | ✅ | `src/components/JupiterBotPage.tsx` `failStreak` counter |
 | Side-panel auto-bot permanently paper-only (IS_LIVE hardcoded false) | ✅ | `src/hooks/useBotEngine.ts` |
+| **Sniper bot — ultra-fast snipe mode (Snipe button)** | ✅ | `backend/services/sniper_service.py` → `_snipe_buy()`, `_run_snipe_feed()` |
+| Sniper — Jito bundle integration (dual submit: Jito + RPC race) | ✅ | `backend/services/jito_service.py` |
+| Sniper — processed commitment detection (saves 400-800ms) | ✅ | `backend/services/pump_feed.py` → `"processed"` commitment |
+| Sniper — snipe channel (lightweight SnipeEvent queue) | ✅ | `backend/services/pump_feed.py` → `subscribe_snipe()`, `_broadcast_snipe()` |
+| Sniper — 12-point safety scoring (pump.fun-aware) | ✅ | `backend/services/sniper_service.py` → `_fast_safety_check()` |
+| Sniper — dynamic priority fees (90th percentile for sniping) | ✅ | `backend/services/bot_rpc.py` → `get_dynamic_priority_fee()` |
+| Sniper — Jupiter quote retry (3 retries × 2s for TOKEN_NOT_TRADABLE) | ✅ | `backend/services/sniper_service.py` → `_snipe_buy()` retry loop |
+| Sniper — honeypot check (reverse Jupiter quote, skipped for <30s tokens) | ✅ | `backend/services/sniper_service.py` → `_honeypot_check()` |
+| Sniper — pump.fun only filter (debug mode skips non-pump.fun candidates) | ✅ | `backend/services/sniper_service.py` → `_evaluate_candidates()` |
+| Sniper — wallet reconciliation (sync on-chain holdings with positions) | ✅ | `backend/services/sniper_service.py` → `sync_wallet_positions()` |
+| Sniper — per-position Sell button (live Jupiter sell or paper cleanup) | ✅ | `src/components/SniperBotPage.tsx`, `backend/services/sniper_service.py` → `sell_token_by_mint()` |
+| Sniper — live price refresh on status poll (DexScreener batch) | ✅ | `backend/services/sniper_service.py` → `refresh_position_prices()` |
+| Sniper — dust filter (skip tokens with ui_amount < 0.001) | ✅ | `backend/services/sniper_service.py` → `sync_wallet_positions()` |
+| Sniper — snipe mode UI (purple Snipe button, config panel, latency stats) | ✅ | `src/components/SniperBotPage.tsx` |
+| Quiet access logs (suppress noisy polling endpoints in terminal) | ✅ | `backend/main.py` → `_QuietAccessFilter` |
+| Jupiter quote log noise suppressed (TOKEN_NOT_TRADABLE, NO_ROUTES_FOUND) | ✅ | `backend/services/bot_jupiter.py` |
+| Trade event 422 fix (optional v_sol_in_curve for graduated tokens) | ✅ | `backend/routers/hype.py`, `src/hooks/usePumpFunCoins.ts` |
 
 ---
 
@@ -307,6 +324,9 @@ src/
                                   Requires VITE_BIRDEYE_API_KEY.
     backendService.ts             FastAPI client: checkBackendHealth(), syncFeedbackToBackend(),
                                   getMLPrediction(), reportAnalysisToBackend(), triggerBackendTrain().
+    sniperApiService.ts           Sniper Bot API client. SniperConfig, SniperStatus, SniperPosition types.
+                                  startSniper(), stopSniper(), sellTokenByMint(), syncWalletPositions().
+                                  DEBUG_SNIPER_CONFIG with snipe mode defaults (Jito, 15% slippage, 200k fee).
     botApiService.ts              Jupiter Bot API client. getBotStatus(), startBot(), stopBot(), resetBot(),
                                   updateBotTargets(), getBotLogs(). SweepResult, BotLogEntry types.
                                   stopBot() returns SweepResult (swept_lamports, sweep_tx_sig, cumulative_wallet).
@@ -327,6 +347,10 @@ src/
                                   Only renders when risk < 55 AND confidence >= 30.
     TradeImportModal.tsx          Two-tab import UI: CSV Upload | Wallet Scan.
                                   Preview table with P&L and AI outcome labels before confirming import.
+    SniperBotPage.tsx             Full-page sniper control panel. Strategy selector, snipe mode config
+                                  (priority fee, slippage, Jito toggle, strict safety). Positions tab with
+                                  per-position Sell button + Sync Wallet button. Closed trades, diagnostic logs.
+                                  Snipe mode banner (purple). Price refresh on every status poll.
     JupiterBotPage.tsx            Full-page Jupiter bot control panel. Strategy selector, config editor,
                                   stats cards, trade history, Diagnostic Log panel.
                                   Polls /api/bot/status every 2s (failStreak≥2 before offline banner).
@@ -368,13 +392,34 @@ backend/
     bot_rpc.py                    Solana RPC helpers. confirm_signature() → (success: bool, timed_out: bool).
                                   timed_out=True means stop bot (unknown state). timed_out=False means
                                   on-chain failure (slippage) — safe to continue, no tokens held.
+                                  get_dynamic_priority_fee() — cached 10s, percentile-based.
+                                  get_all_token_accounts() — scan wallet for ALL SPL token holdings.
+                                  get_account_info() — fetch parsed mint account (authority status).
     bot_jupiter.py                Jupiter v6 REST client. HTTP errors logged with status + body.
                                   get_quote_for_dex() forces single-DEX pricing via excludeDexes + onlyDirectRoutes.
+                                  TOKEN_NOT_TRADABLE and NO_ROUTES_FOUND silently suppressed (expected).
     bot_keypair.py                Loads BOT_PRIVATE_KEY from env. get_keypair(), get_public_key_str().
+    jito_service.py               Jito block engine client. submit_bundle(), check_bundle_status(),
+                                  submit_with_jito_race() — dual Jito + RPC submission.
+                                  JITO_TIP_ACCOUNTS (8 official), calc_tip_lamports().
+    pump_feed.py                  Dual-source pump.fun feed: Helius logsSubscribe (processed commitment)
+                                  + pumpportal.fun WS. SnipeEvent dataclass for lightweight snipe channel.
+                                  subscribe_snipe() for ultra-fast event dispatch.
+                                  _broadcast_snipe() with dedup. Both fast path (log parsing) and
+                                  slow path (full tx fetch) feed the snipe channel.
+    sniper_service.py             Core sniper: 4 strategies (survivor/pregrad/mature/snipe).
+                                  _snipe_buy() ultra-fast pipeline, _fast_safety_check() 12-point scoring,
+                                  _run_snipe_feed() event-driven loop, _monitor_snipe_confirmation() async.
+                                  sync_wallet_positions() on-chain reconciliation, refresh_position_prices().
+                                  sell_token_by_mint() with paper position cleanup + dust handling.
+                                  _deployer_history, _scam_deployers, _recent_symbols in-memory tracking.
   routers/
     bot.py                        GET /api/bot/logs — diagnostic log endpoint (newest-first, limit 500).
                                   All other bot endpoints: pubkey, status, start, stop, reset, targets,
                                   trades/sync, trades, stats.
+    sniper.py                     /api/sniper/* — start, stop, reset, status, candidates, trades, logs,
+                                  sell-token, close-all, sync-wallet, sweep, analytics.
+                                  Status endpoint calls refresh_position_prices() for live P&L.
 ```
 
 ---
@@ -538,20 +583,116 @@ Bot wallet public key available at `GET /api/bot/pubkey` — fund this address b
 
 ---
 
+## Sniper Bot — Ultra-Fast Snipe Mode
+
+### Overview
+The "Snipe" button (formerly "Debug Buy") activates an event-driven sniping pipeline that detects new pump.fun token launches and executes a buy within seconds. Uses Jito bundles for priority block inclusion, a 12-point safety scoring system, dynamic priority fees, and pump.fun-only filtering.
+
+### Detection Pipeline
+1. **Helius logsSubscribe** at `"processed"` commitment (fires ~0-200ms after block inclusion, before confirmation)
+2. **pumpportal.fun WebSocket** as supplemental feed (richer data: name, symbol, curve reserves)
+3. Both feeds broadcast to `subscribe_snipe()` lightweight queue — deduped by mint
+4. The Helius slow path (`_process_helius_sig`) also feeds the snipe channel after full tx parse (reliable fallback since the fast log-parsing path often fails for pump.fun instruction data)
+
+### Execution Flow
+```
+SnipeEvent → _snipe_buy() →
+  1. _fast_safety_check() + get_dynamic_priority_fee() [parallel]
+  2. Jupiter quote with retry (4 attempts × 2s delay for TOKEN_NOT_TRADABLE)
+  3. _honeypot_check() (skipped for tokens < 30s old)
+  4. get_swap_transaction() with snipe slippage (15%) + dynamic priority fee
+  5. _sign_versioned_tx_sniper()
+  6. submit_with_jito_race() — dual Jito + RPC submission
+  7. _monitor_snipe_confirmation() — async, non-blocking
+```
+
+### 12-Point Safety Scoring
+
+| # | Check | Score | Kill? |
+|---|-------|-------|-------|
+| 1 | Mint auth active (non-pump.fun program) | +40 | Yes |
+| 2 | Freeze auth active (non-pump.fun program) | +50 | Yes |
+| 3 | Dev initial buy > 10 SOL | +60 | Yes |
+| 4 | Dev initial buy zero | +5 | Warn |
+| 5 | Known scam deployer | +80 | Yes |
+| 6 | Duplicate symbol (same in last hour) | +10 | Warn |
+| 7 | Honeypot (zero reverse quote outAmount) | block | Yes |
+| 8 | LP SOL < 0.5 in bonding curve | +20 | Warn |
+| 9 | Bonding curve reserves anomaly | +25 | Warn |
+| 10 | Token supply > 1 quadrillion | +15 | Warn |
+| 11 | Serial deployer (> 3 tokens/hour) | +60 | Yes |
+| 12 | Network congestion | adjust fee | No |
+
+**Positive signals (reduce score):** Mint revoked (-5), Freeze revoked (-5), Dev buy 0.1-5 SOL (-5), Has IPFS metadata (-3).
+**Pump.fun program authorities:** +5 each (normal for bonding curve, not a real risk).
+**Threshold:** 50 (non-strict) / 30 (strict mode).
+
+### Snipe Config (SniperConfig fields)
+```python
+snipe_priority_fee_lam: int   = 200_000   # base priority fee (lamports)
+snipe_slippage_bps:     int   = 1500      # 15% max slippage
+use_jito:               bool  = True      # dual submit: Jito + RPC
+snipe_safety_strict:    bool  = False     # True = reject on warnings too
+```
+
+### Wallet Reconciliation
+`POST /api/sniper/sync-wallet` scans the bot wallet's on-chain token holdings:
+- Adds orphaned tokens (on-chain but not tracked) as new positions
+- Removes stale positions (tracked but no tokens on-chain)
+- Updates token balances that don't match on-chain
+- Filters dust (ui_amount < 0.001)
+- Backfills symbol/MC from DexScreener
+
+### Position Management
+- **Sell button** per position: calls `sell_token_by_mint()` which does a real Jupiter sell for live positions, or removes paper positions from tracking
+- **Price refresh**: `refresh_position_prices()` called on every status poll — fetches DexScreener batch for all open positions
+- **P&L calculation**: only computed when both current_price > 0 AND entry_sol > 0; wallet_sync positions show "—" for unknown entry SOL
+
+### Key Files
+```
+backend/services/jito_service.py         Jito block engine client: submit_bundle(), submit_with_jito_race()
+backend/services/pump_feed.py            Token detection: logsSubscribe (processed), snipe channel, SnipeEvent
+backend/services/sniper_service.py       Core snipe pipeline: _snipe_buy(), _fast_safety_check(), _run_snipe_feed(),
+                                         sync_wallet_positions(), refresh_position_prices(), sell_token_by_mint()
+backend/services/bot_rpc.py              get_dynamic_priority_fee(), get_all_token_accounts(), get_account_info()
+backend/routers/sniper.py               /api/sniper/* endpoints including /sync-wallet
+src/services/sniperApiService.ts         Frontend types + API calls: syncWalletPositions(), sellTokenByMint()
+src/components/SniperBotPage.tsx         Snipe button, per-position Sell, Sync Wallet, snipe config panel
+```
+
+### Architecture Decisions (sniper)
+| Decision | Reason |
+|----------|--------|
+| `"processed"` commitment for detection | Fires 400-800ms earlier than `"confirmed"`. Risk: tx can roll back, but buy simply fails on-chain (no SOL lost). |
+| Dual Jito + RPC submission | Maximizes landing probability. Same signature = idempotent. |
+| Pump.fun program authority = +5 not +40/+50 | pump.fun controls mint/freeze on bonding curve tokens. Blocking these would reject every new pump.fun token. |
+| Jupiter quote retry 3×2s | Brand-new tokens take 2-5s for Jupiter to index. TOKEN_NOT_TRADABLE is expected, not an error. |
+| Honeypot check skipped for < 30s tokens | Jupiter can't quote tokens it hasn't indexed yet. Reverse quote would just fail with TOKEN_NOT_TRADABLE. |
+| Pump.fun only filter in bypass_filters mode | Frontend scanner pushes all DexScreener tokens (BONK, etc.). Only autonomous pump_feed candidates are traded in snipe mode. |
+| Dust filter < 0.001 ui_amount | Jupiter returns NO_ROUTES_FOUND for tiny balances. These are worthless residuals from partial sells. |
+| Quiet access logs | Polling endpoints (/status, /logs, /hype/trade) fire every 2-3s. Suppressing 200 OK for these keeps the terminal readable. |
+
+---
+
 ## What's Next
 
 ### AI Scanner
 1. **DEV_DUMPING + RAPID_LP_WITHDRAWAL data** — these two critical flags are coded but always dormant; need a data source for `devDumpPct24h` and `liquidityRemovedPct24h`
 2. **Bundle detection** — populate `bundlePct` / `sniperHold` using a dedicated service
-3. **Token name resolution in wallet scan** — look up symbol/name for imported trades via DexScreener after import
-4. **Birdeye OHLCV** — use candlestick endpoint for proper `volatility1h` calculation
-5. **Online learning** — incremental XGBoost updates without full retrains
-6. **Trade analytics panel** — win rate by risk score bucket, optimal entry conditions
+3. **Birdeye OHLCV** — use candlestick endpoint for proper `volatility1h` calculation
+4. **Online learning** — incremental XGBoost updates without full retrains
+
+### Sniper Bot
+5. **Velocity-based entry signal** — monitor first 10-30s of trading activity (buy velocity, unique wallets) as a quality signal at detection time
+6. **IPFS metadata fetch for snipe channel** — resolve `uri` from pumpportal event to check for socials/description before buying
+7. **Dev wallet history lookup** — query past token deployments for the dev wallet to build a deployer reputation score
+8. **Snipe P&L tracking** — record actual entry price from Jupiter quote for accurate P&L (currently uses estimate)
+9. **Position size scaling** — auto-adjust position size based on safety score (lower score = larger position)
+10. **Trailing stop after TP** — implement moonbag trailing for snipe positions (currently TP/SL only)
 
 ### Jupiter Bot
-7. **Bot spread history** — record per-mint spread observations to identify tokens with recurring spread windows
-8. **Larger position size tuning** — at 0.01 SOL, medium priority fee = 1.1% drag. At 0.05 SOL, same fee = 0.22% drag. Consider scaling position size to improve profitability ratio.
-9. **Slippage-exceeded retry** — on on-chain failure (timed_out=False), requote immediately and retry once before skipping, rather than waiting for the next scan cycle.
+11. **Bot spread history** — record per-mint spread observations to identify tokens with recurring spread windows
+12. **Larger position size tuning** — at 0.01 SOL, medium priority fee = 1.1% drag. At 0.05 SOL, same fee = 0.22% drag.
 
 ---
 

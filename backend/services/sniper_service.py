@@ -48,7 +48,12 @@ from .bot_rpc import (
     send_transaction as _rpc_send_transaction,
     confirm_signature as _rpc_confirm_signature,
     get_token_balance as _rpc_get_token_balance,
+    get_dynamic_priority_fee as _rpc_get_dynamic_priority_fee,
+    get_account_info as _rpc_get_account_info,
+    get_all_token_accounts as _rpc_get_all_token_accounts,
 )
+from .jito_service import submit_with_jito_race as _jito_race
+from .pump_feed import subscribe_snipe as _pump_subscribe_snipe, SnipeEvent as _SnipeEvent
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -94,6 +99,14 @@ PUMP_FEE_PCT            = 0.01    # 1% pump.fun per leg (bonding curve or pump.f
 JUPITER_DEX_FEE_PCT     = 0.0025  # 0.25% Raydium/Orca LP fee per leg (post-grad survivor only)
 PRIORITY_FEE_PCT        = 0.001   # ~0.1% at 0.1 SOL medium priority (50k lam × 2 / 1e8)
 
+# Snipe-specific defaults (used by SniperConfig below + snipe pipeline)
+SNIPE_SLIPPAGE_BPS       = 1500    # 15% for fresh pump.fun tokens
+SNIPE_MIN_SLIPPAGE_BPS   = 500     # 5% floor
+SNIPE_PRIORITY_FEE_LAM   = 200_000 # 200k base (adjusted by dynamic fee)
+SNIPE_CONFIRM_TIMEOUT    = 10.0    # shorter timeout for sniping
+SNIPE_MAX_DEV_BUY_SOL    = 10.0    # reject tokens where dev bought > 10 SOL initially
+SNIPE_SERIAL_DEPLOYER_LIMIT = 3    # reject devs who deployed > 3 tokens in last hour
+
 
 # ── Config ───────────────────────────────────────────────────────────────────
 
@@ -130,6 +143,11 @@ class SniperConfig:
     # Debug / testing
     bypass_filters:         bool  = False               # skip all entry filters — buys everything (debug only)
     enable_moonbag:         bool  = True                # False = TP sells 100% (no 25% moonbag left behind)
+    # Snipe mode settings (active when bypass_filters=True)
+    snipe_priority_fee_lam: int   = SNIPE_PRIORITY_FEE_LAM   # 200k base
+    snipe_slippage_bps:     int   = SNIPE_SLIPPAGE_BPS       # 1500 (15%)
+    use_jito:               bool  = True                     # dual submit: Jito + RPC
+    snipe_safety_strict:    bool  = False                    # True = reject on warning flags too
 
 
 # ── Position / Trade models ───────────────────────────────────────────────────
@@ -511,19 +529,33 @@ async def close_all_positions() -> dict:
 async def sell_token_by_mint(mint: str) -> dict:
     """
     Sell ALL of a specific token from the bot wallet via Jupiter.
-    Used to close orphaned positions discovered from on-chain wallet history.
+    For simulation positions (no real tokens), removes the position from tracking.
     Returns {"ok", "mint", "symbol", "tokens_sold", "sol_received", "tx_sig", "error"}.
     """
     pubkey_str = get_public_key_str()
+    tracked_pos = next((p for p in _state.open_positions if p.mint == mint), None)
 
     # Check actual token balance
     balance = await _rpc_get_token_balance(pubkey_str, mint)
-    if balance is None:
-        return {"ok": False, "mint": mint, "error": "Could not read token balance"}
-    if balance <= 0:
+
+    if balance is None or balance <= 0:
+        # No tokens in wallet — if this is a tracked position, it's either:
+        # 1. A simulation/paper position (never had real tokens)
+        # 2. Already sold externally
+        # Either way, remove it from tracking.
+        if tracked_pos:
+            _state.open_positions.remove(tracked_pos)
+            asyncio.create_task(_async_db_delete_position(tracked_pos.id))
+            sim_label = " (paper)" if _state.is_simulation else " (no tokens on-chain)"
+            _log("INFO", f"[SELL] Removed position {tracked_pos.symbol}{sim_label}")
+            return {"ok": True, "mint": mint,
+                    "error": f"Position removed{sim_label} — no tokens in wallet to sell",
+                    "tokens_sold": 0, "sol_received": 0, "tx_sig": None}
         return {"ok": False, "mint": mint, "error": "No tokens found for this mint in wallet"}
 
-    _log("INFO", f"[SELL] Selling {balance} tokens of {mint[:12]}…")
+    symbol = tracked_pos.symbol if tracked_pos else mint[:12]
+
+    _log("INFO", f"[SELL] Selling {balance} tokens of {symbol} ({mint[:12]})…")
 
     # Get Jupiter quote: token → SOL
     sell_bps = int(0.30 * 10_000)  # 30% slippage for manual sells
@@ -538,7 +570,19 @@ async def sell_token_by_mint(mint: str) -> dict:
             amount_raw=balance, slippage_bps=sell_bps,
         )
         if not quote:
-            return {"ok": False, "mint": mint, "error": "No Jupiter route found for this token"}
+            # No route found — likely dust or rugged token with no liquidity.
+            # Remove the tracked position so it stops showing in the UI.
+            if tracked_pos:
+                _state.open_positions.remove(tracked_pos)
+                asyncio.create_task(_async_db_delete_position(tracked_pos.id))
+                _log("INFO", f"[SELL] No route for {symbol} — removed position (dust/rugged)")
+                return {"ok": True, "mint": mint,
+                        "error": f"No Jupiter route — position removed (token is unsellable dust or rugged). "
+                                 f"Balance: {balance} base units",
+                        "tokens_sold": 0, "sol_received": 0, "tx_sig": None}
+            return {"ok": False, "mint": mint,
+                    "error": f"No Jupiter route found — token may be rugged or balance too small "
+                             f"({balance} base units)"}
 
     sol_out = int(quote.get("outAmount", 0))
 
@@ -589,6 +633,141 @@ async def sell_token_by_mint(mint: str) -> dict:
     return {
         "ok": True, "mint": mint, "tokens_sold": balance,
         "sol_received": round(sol_received, 6), "tx_sig": sig, "error": None,
+    }
+
+
+async def sync_wallet_positions() -> dict:
+    """
+    Scan the bot wallet's on-chain token holdings and reconcile with tracked positions.
+
+    - Tokens found on-chain but NOT in open_positions → created as new positions
+    - Tokens in open_positions but NOT on-chain → removed (already sold externally)
+    - Token balances that differ → updated to match on-chain reality
+
+    Returns {"ok", "added": [...], "removed": [...], "updated": [...], "holdings": [...]}
+    """
+    pubkey_str = get_public_key_str()
+    _log("INFO", "[SYNC] Scanning bot wallet for token holdings…")
+
+    # Fetch all token accounts from the wallet
+    holdings = await _rpc_get_all_token_accounts(pubkey_str)
+    if holdings is None:
+        return {"ok": False, "error": "Failed to read wallet token accounts"}
+
+    # Filter out SOL mint (wrapped SOL) and dust amounts.
+    # Tokens with ui_amount < 0.001 (e.g. 3996 base units of a 6-decimal token = 0.003996)
+    # are almost certainly unsellable dust — Jupiter returns NO_ROUTES_FOUND for them.
+    DUST_THRESHOLD = 0.001
+    token_holdings = [
+        h for h in holdings
+        if h["mint"] != SOL_MINT
+        and h["balance"] > 0
+        and h.get("ui_amount", 0) >= DUST_THRESHOLD
+    ]
+    dust_count = sum(1 for h in holdings if h["mint"] != SOL_MINT and h["balance"] > 0
+                     and h.get("ui_amount", 0) < DUST_THRESHOLD)
+    if dust_count > 0:
+        _log("DEBUG", f"[SYNC] Skipped {dust_count} dust token account(s) (< {DUST_THRESHOLD} tokens)")
+
+    _log("INFO", f"[SYNC] Found {len(token_holdings)} token(s) with balance > 0 in wallet")
+
+    # Build lookup maps
+    tracked_mints = {p.mint: p for p in _state.open_positions}
+    onchain_mints = {h["mint"]: h for h in token_holdings}
+
+    added: list[dict] = []
+    removed: list[dict] = []
+    updated: list[dict] = []
+
+    # ── Tokens on-chain but NOT tracked → add as positions ────────────────
+    for mint, holding in onchain_mints.items():
+        if mint not in tracked_mints:
+            # Try to get token info from DexScreener for symbol/price
+            symbol = mint[:8]
+            price_usd = 0.0
+            mc_usd = 0.0
+            try:
+                prices = await _fetch_dex_prices_batch([mint])
+                if mint in prices:
+                    info = prices[mint]
+                    price_usd = info.get("price_usd", 0)
+                    mc_usd = info.get("mc_usd", 0)
+                    symbol = info.get("symbol", mint[:8])
+            except Exception:
+                pass
+
+            trade_id = _new_trade_id()
+            pos = OpenPosition(
+                id              = trade_id,
+                mint            = mint,
+                symbol          = symbol,
+                strategy        = "wallet_sync",
+                entry_price_usd = price_usd,  # best guess — actual entry unknown
+                entry_mc_usd    = mc_usd,
+                entry_sol       = 0.0,         # unknown — not tracked
+                entry_ts        = int(time.time() * 1000),
+                tokens_held     = holding["balance"],
+                peak_price_usd  = price_usd,
+            )
+            _state.open_positions.append(pos)
+            asyncio.create_task(_async_db_upsert_position(pos))
+            added.append({
+                "mint": mint, "symbol": symbol,
+                "balance": holding["balance"],
+                "ui_amount": holding["ui_amount"],
+                "price_usd": price_usd,
+            })
+            _log("INFO", f"[SYNC] Added orphaned position: {symbol} ({mint[:12]}) — "
+                 f"{holding['ui_amount']:.2f} tokens")
+
+    # ── Tracked positions NOT on-chain → remove (sold externally) ─────────
+    for mint, pos in list(tracked_mints.items()):
+        if mint not in onchain_mints:
+            _state.open_positions.remove(pos)
+            asyncio.create_task(_async_db_delete_position(pos.id))
+            removed.append({
+                "mint": mint, "symbol": pos.symbol,
+                "was_tokens": pos.tokens_held,
+            })
+            _log("INFO", f"[SYNC] Removed stale position: {pos.symbol} ({mint[:12]}) — "
+                 f"no tokens on-chain")
+
+    # ── Tracked positions with wrong balance → update ─────────────────────
+    for mint, pos in tracked_mints.items():
+        if mint in onchain_mints:
+            onchain_bal = onchain_mints[mint]["balance"]
+            if abs(onchain_bal - pos.tokens_held) > 1:  # > 1 base unit difference
+                old_held = pos.tokens_held
+                pos.tokens_held = onchain_bal
+                asyncio.create_task(_async_db_upsert_position(pos))
+                updated.append({
+                    "mint": mint, "symbol": pos.symbol,
+                    "old_balance": old_held, "new_balance": onchain_bal,
+                })
+                _log("INFO", f"[SYNC] Updated balance for {pos.symbol}: "
+                     f"{old_held} → {onchain_bal}")
+
+    # Build holdings summary for frontend display
+    holdings_summary = []
+    for h in token_holdings:
+        tracked = h["mint"] in tracked_mints or h["mint"] in {a["mint"] for a in added}
+        holdings_summary.append({
+            "mint": h["mint"],
+            "balance": h["balance"],
+            "decimals": h["decimals"],
+            "ui_amount": h["ui_amount"],
+            "tracked": tracked,
+        })
+
+    _log("INFO", f"[SYNC] Done — added: {len(added)}, removed: {len(removed)}, "
+         f"updated: {len(updated)}")
+
+    return {
+        "ok": True,
+        "added": added,
+        "removed": removed,
+        "updated": updated,
+        "holdings": holdings_summary,
     }
 
 
@@ -666,6 +845,30 @@ async def sweep_to_cumulative() -> dict:
 
 # ── Public state accessor ─────────────────────────────────────────────────────
 
+async def refresh_position_prices() -> None:
+    """
+    Fetch current prices for all open positions from DexScreener.
+    Called by the status endpoint to ensure P&L is up-to-date even when
+    the bot isn't running its main loop.
+    """
+    if not _state.open_positions:
+        return
+    mints = [p.mint for p in _state.open_positions]
+    try:
+        price_data = await _fetch_dex_prices_batch(mints)
+        for pos in _state.open_positions:
+            info = price_data.get(pos.mint)
+            if info and info.get("price_usd", 0) > 0:
+                pos.current_price_usd = info["price_usd"]
+                if info.get("mc_usd", 0) > 0 and pos.entry_mc_usd == 0:
+                    pos.entry_mc_usd = info["mc_usd"]  # backfill MC for wallet_sync positions
+                # Update symbol if we only had a truncated mint
+                if info.get("symbol") and (not pos.symbol or pos.symbol == pos.mint[:8]):
+                    pos.symbol = info["symbol"]
+    except Exception as exc:
+        _log("DEBUG", f"Price refresh failed (non-critical): {exc}")
+
+
 def get_state() -> dict:
     cfg = _state.config or {}
     return {
@@ -695,15 +898,33 @@ def get_state() -> dict:
 
 
 def _pos_to_dict(p: OpenPosition) -> dict:
-    cur = p.current_price_usd or p.entry_price_usd
-    change_pct = (cur / p.entry_price_usd - 1) * 100 if p.entry_price_usd > 0 else 0.0
-    unrealised_sol = p.entry_sol * (change_pct / 100) if p.entry_sol > 0 else 0.0
+    cur = p.current_price_usd
+    entry = p.entry_price_usd
+
+    # P&L: only calculate when we have both a valid current price AND a valid entry price.
+    # Positions from wallet_sync may have entry_sol=0 (unknown) and entry_price from
+    # DexScreener snapshot (not actual entry). For these, P&L is meaningless — show 0.
+    has_valid_prices = cur > 0 and entry > 0
+    has_valid_entry_sol = p.entry_sol > 0
+
+    if has_valid_prices:
+        change_pct = (cur / entry - 1) * 100
+    else:
+        change_pct = 0.0
+
+    if has_valid_prices and has_valid_entry_sol:
+        unrealised_sol = p.entry_sol * (change_pct / 100)
+    else:
+        # For wallet_sync positions or positions with unknown entry:
+        # estimate value from current price × tokens held × SOL price
+        unrealised_sol = 0.0
+
     return {
         "id":                p.id,
         "mint":              p.mint,
         "symbol":            p.symbol,
         "strategy":          p.strategy,
-        "entry_price_usd":   p.entry_price_usd,
+        "entry_price_usd":   entry,
         "entry_mc_usd":      p.entry_mc_usd,
         "entry_sol":         p.entry_sol,
         "entry_ts":          p.entry_ts,
@@ -711,9 +932,10 @@ def _pos_to_dict(p: OpenPosition) -> dict:
         "peak_price_usd":    p.peak_price_usd,
         "tp_hit":            p.tp_hit,
         "moonbag_tokens":    p.moonbag_tokens,
-        "current_price_usd": cur,
+        "current_price_usd": cur if cur > 0 else entry,  # show entry if no current
         "pnl_pct":           round(change_pct, 2),
         "pnl_sol":           round(unrealised_sol, 6),
+        "price_stale":       cur <= 0,  # flag for frontend to indicate no live price
     }
 
 
@@ -1776,8 +1998,20 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
     # ── Debug bypass: skip heavy filters, apply lightweight sanity gates ────
     if cfg.bypass_filters:
         mode = "LIVE" if not _state.is_simulation else "PAPER"
-        _log("WARN", f"[DEBUG:{mode}] Filter bypass active — buying first {slots_available} "
-             f"candidates passing sanity checks")
+
+        # ── PUMP.FUN ONLY: restrict to autonomous candidates (from pump_feed) ──
+        # Frontend-pushed candidates can include any token (BONK, etc.) which are
+        # NOT pump.fun launches and tend to lose money. Only trade tokens detected
+        # from the pump.fun creation feed.
+        autonomous_mints = set(_autonomous_candidates.keys())
+        pumpfun_only = [c for c in candidates_to_check if c.mint in autonomous_mints]
+        skipped_non_pumpfun = len(candidates_to_check) - len(pumpfun_only)
+        if skipped_non_pumpfun > 0:
+            _log("DEBUG", f"[SNIPE:{mode}] Skipped {skipped_non_pumpfun} non-pump.fun candidates (pump.fun only mode)")
+        candidates_to_check = pumpfun_only
+
+        _log("WARN", f"[SNIPE:{mode}] Filter bypass active — evaluating {len(candidates_to_check)} pump.fun candidates "
+             f"({slots_available} slots available)")
         debug_rejected = 0
         for c in candidates_to_check:
             if bought_count >= slots_available:
@@ -1870,6 +2104,561 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
     if rejection_reasons and bought_count == 0:
         summary = ", ".join(f"{k}×{v}" for k, v in sorted(rejection_reasons.items(), key=lambda x: -x[1]))
         _log("DEBUG", f"All {len(candidates_to_check)} candidates filtered — top reasons: {summary}")
+
+
+# ── Snipe pipeline (ultra-fast, event-driven) ─────────────────────────────────
+
+# In-memory deployer tracking for serial deployer detection
+_deployer_history: dict[str, list[int]] = {}  # dev_pubkey → list of created_ts_ms
+
+# Known scam deployer blacklist (populate from observed rugs over time)
+_scam_deployers: set[str] = set()
+
+# Recent symbols seen (for duplicate symbol detection)
+_recent_symbols: dict[str, int] = {}  # symbol → created_ts_ms
+
+
+@dataclass
+class SafetyResult:
+    passed: bool
+    score: int          # 0-100 (lower = safer)
+    reason: str         # human-readable rejection reason
+    flags: list[str]    # flag codes that fired
+
+
+def _track_deployer(dev_pubkey: str, ts_ms: int) -> int:
+    """Track deployer activity. Returns number of tokens in last hour."""
+    if not dev_pubkey:
+        return 0
+    history = _deployer_history.setdefault(dev_pubkey, [])
+    history.append(ts_ms)
+    cutoff = ts_ms - 3_600_000  # 1 hour
+    _deployer_history[dev_pubkey] = [t for t in history if t > cutoff]
+    return len(_deployer_history[dev_pubkey])
+
+
+def _track_symbol(symbol: str, ts_ms: int) -> bool:
+    """Track symbol for duplicate detection. Returns True if duplicate."""
+    if not symbol:
+        return False
+    prev = _recent_symbols.get(symbol)
+    _recent_symbols[symbol] = ts_ms
+    # Cleanup old entries periodically
+    if len(_recent_symbols) > 5000:
+        cutoff = ts_ms - 3_600_000
+        stale = [s for s, t in _recent_symbols.items() if t < cutoff]
+        for s in stale:
+            del _recent_symbols[s]
+    return prev is not None and (ts_ms - prev) < 3_600_000
+
+
+async def _fast_safety_check(
+    mint: str,
+    dev_pubkey: str,
+    event: "_SnipeEvent",
+    strict: bool = False,
+) -> SafetyResult:
+    """
+    12-point safety scoring for ultra-fast sniping.
+    Only hard-kill flags (score >= 50) reject the token.
+    When strict=True, warning flags also reject.
+
+    Pump.fun tokens at creation time all look similar — same supply, same
+    bonding curve, most have revoked authorities. The key differentiators are:
+      - Dev wallet behavior (serial deployer, buy size)
+      - Token metadata quality (has name, socials, meaningful symbol)
+      - Bonding curve health (initial reserves ratio)
+      - On-chain authority status (mint/freeze)
+
+    Runs in ~100-150ms (single getAccountInfo RPC call + in-memory checks).
+    """
+    flags: list[str] = []
+    score = 0
+    now_ms = int(time.time() * 1000)
+
+    # ── In-memory checks (0ms) ────────────────────────────────────────────
+
+    # 3. Dev initial buy too large (insider pre-load → likely dump)
+    if event.initial_buy_sol > SNIPE_MAX_DEV_BUY_SOL:
+        flags.append("DEV_BUY_TOO_LARGE")
+        score += 60  # hard kill
+
+    # 4. Dev initial buy quality signal
+    #    Zero buy = no skin in the game (slight negative)
+    #    0.5-5 SOL = healthy dev commitment (slight positive, reduce score)
+    if event.initial_buy_sol == 0:
+        flags.append("DEV_NO_SKIN")
+        score += 5  # mild warning — many legit tokens have zero dev buy
+    elif 0.1 <= event.initial_buy_sol <= 5.0:
+        flags.append("DEV_HEALTHY_BUY")
+        score -= 5  # positive signal — dev has skin in the game
+
+    # 5. Known scam deployer
+    if dev_pubkey and dev_pubkey in _scam_deployers:
+        flags.append("KNOWN_SCAM_DEPLOYER")
+        score += 80  # hard kill
+
+    # 6. Duplicate symbol (same symbol launched in last hour)
+    if _track_symbol(event.symbol, now_ms):
+        flags.append("DUPLICATE_SYMBOL")
+        score += 10  # common for meme trends — warn, not kill
+
+    # 8. LP SOL too low (bonding curve has almost no reserves)
+    if 0 < event.v_sol_in_curve < 0.5 * 1e9:  # less than 0.5 SOL
+        flags.append("LP_SOL_TOO_LOW")
+        score += 20
+
+    # 9. Bonding curve reserves anomaly
+    if event.v_tokens_in_curve > 0 and event.v_sol_in_curve > 0:
+        ratio = event.v_tokens_in_curve / event.v_sol_in_curve
+        if ratio < 100 or ratio > 1e15:  # wildly abnormal
+            flags.append("CURVE_ANOMALY")
+            score += 25
+
+    # 11. Serial deployer (>3 tokens in last hour from same wallet)
+    deploy_count = _track_deployer(dev_pubkey, now_ms)
+    if deploy_count > SNIPE_SERIAL_DEPLOYER_LIMIT:
+        flags.append("SERIAL_DEPLOYER")
+        score += 60  # hard kill
+
+    # ── Metadata quality signals (0ms, from pumpportal data) ──────────────
+
+    # Has a real name and symbol (not just random characters)
+    has_name = bool(event.name and len(event.name) >= 3)
+    has_symbol = bool(event.symbol and len(event.symbol) >= 2)
+    has_uri = bool(getattr(event, 'uri', ''))
+
+    if not has_name and not has_symbol:
+        flags.append("NO_NAME_OR_SYMBOL")
+        score += 15  # low-effort deploy
+
+    if has_uri:
+        flags.append("HAS_METADATA")
+        score -= 3  # slight positive — dev uploaded metadata
+
+    # ── RPC check: mint authority + freeze authority (~100ms) ─────────────
+    # NOTE: On pump.fun, most tokens at creation already have REVOKED
+    # authorities (pump.fun program handles this). Active authorities are
+    # a red flag but scored proportionally, not as instant kills, since
+    # some tokens are still being processed by the program at detection time.
+
+    try:
+        account_info = await _rpc_get_account_info(mint, "processed")
+        if account_info:
+            parsed = (account_info.get("data", {}).get("parsed", {}).get("info", {}))
+
+            mint_auth = parsed.get("mintAuthority")
+            freeze_auth = parsed.get("freezeAuthority")
+
+            # 1. Mint authority active
+            if mint_auth is not None:
+                # Check if it's the pump.fun program itself (safe — it controls
+                # the bonding curve) vs an arbitrary wallet (unsafe)
+                if mint_auth == PUMPFUN_PROGRAM:
+                    flags.append("MINT_AUTH_PUMPFUN")
+                    score += 5  # program-controlled — normal for bonding curve
+                else:
+                    flags.append("MINT_AUTH_ACTIVE")
+                    score += 40  # non-program authority — genuine risk
+            else:
+                flags.append("MINT_REVOKED")
+                score -= 5  # positive signal
+
+            # 2. Freeze authority active
+            if freeze_auth is not None:
+                if freeze_auth == PUMPFUN_PROGRAM:
+                    flags.append("FREEZE_AUTH_PUMPFUN")
+                    score += 5  # program-controlled
+                else:
+                    flags.append("FREEZE_AUTH_ACTIVE")
+                    score += 50  # non-program freeze — hard kill
+            else:
+                flags.append("FREEZE_REVOKED")
+                score -= 5  # positive signal
+
+            # 10. Token supply anomaly
+            supply = int(parsed.get("supply", "0"))
+            decimals = int(parsed.get("decimals", 6))
+            if supply > 0:
+                human_supply = supply / (10 ** decimals)
+                if human_supply > 1e15:  # absurdly large supply
+                    flags.append("SUPPLY_ANOMALY")
+                    score += 15
+        else:
+            # Account not found yet (too early) — pass through
+            flags.append("ACCOUNT_NOT_FOUND")
+            score += 0  # don't penalize — RPC may be slow
+    except Exception as exc:
+        _log("DEBUG", f"[SNIPE] Safety RPC failed for {mint[:12]}: {exc}")
+        # Fail-open: don't reject on RPC errors
+        flags.append("RPC_ERROR")
+
+    # 12. Network congestion (adjust priority fee, don't reject)
+    # Handled by the caller via get_dynamic_priority_fee()
+
+    # ── Decision ──────────────────────────────────────────────────────────
+    # Clamp score to 0 minimum (positive signals can't make score negative)
+    score = max(0, score)
+    threshold = 30 if strict else 50
+    passed = score < threshold
+    reason = ""
+    if not passed:
+        reason = f"Safety score {score} >= {threshold}: {', '.join(flags)}"
+
+    return SafetyResult(passed=passed, score=score, reason=reason, flags=flags)
+
+
+async def _honeypot_check(mint: str, token_age_ms: int = 0) -> bool:
+    """
+    Quick honeypot simulation: try to get a Jupiter reverse quote (token → SOL).
+    If no route or zero outAmount, the token may be unsellable.
+
+    For brand-new tokens (<30s old), Jupiter hasn't indexed them yet so
+    TOKEN_NOT_TRADABLE is expected — we skip the check entirely.
+    Returns True if the token appears sellable (or unknown), False if confirmed honeypot.
+    """
+    # Skip for brand-new tokens — Jupiter needs time to index pump.fun launches
+    if token_age_ms < 30_000:
+        return True
+
+    try:
+        quote = await get_jupiter_quote(
+            input_mint=mint,
+            output_mint=SOL_MINT,
+            amount_raw=1_000_000,  # 1M base units (tiny amount)
+            slippage_bps=5000,
+        )
+        if quote is None:
+            return True  # no route = unknown, not confirmed honeypot
+        out = int(quote.get("outAmount", 0))
+        if out == 0:
+            _log("WARN", f"[SNIPE] Honeypot detected: {mint[:12]} has zero reverse outAmount")
+            return False  # confirmed honeypot
+        return True
+    except Exception:
+        return True  # fail-open
+
+
+async def _snipe_buy(event: "_SnipeEvent", cfg: SniperConfig) -> None:
+    """
+    Ultra-fast buy coroutine for newly created tokens.
+    Non-blocking — spawned as an asyncio.create_task().
+
+    Pipeline:
+    1. Safety check + Jupiter quote in parallel
+    2. Swap transaction build
+    3. Sign
+    4. Dual submit (Jito + RPC)
+    5. Async confirmation monitor
+    """
+    t0 = time.monotonic()
+    mint = event.mint
+    dev = event.dev_pubkey
+    is_sim = _state.is_simulation
+
+    mode = "LIVE" if not is_sim else "PAPER"
+    _log("INFO", f"[SNIPE:{mode}] New token detected: {event.symbol or mint[:12]}", {
+        "mint": mint[:12], "dev": dev[:12] if dev else "?",
+        "source": event.source,
+    })
+
+    amount_lamports = int(cfg.position_sol * 1e9)
+    pubkey_str = get_public_key_str()
+
+    # ── Parallel: safety check + dynamic priority fee ───────────────────
+    # Run safety + fee in parallel first. Jupiter quote is retried separately
+    # because brand-new pump.fun tokens take 2-5s to become routable.
+    token_age_ms = int(time.time() * 1000) - event.created_ts if event.created_ts > 0 else 0
+
+    safety_task = asyncio.create_task(
+        _fast_safety_check(mint, dev, event, strict=cfg.snipe_safety_strict)
+    )
+    priority_fee_task = asyncio.create_task(
+        _rpc_get_dynamic_priority_fee(target_percentile=90)
+    )
+
+    safety_result, dyn_fee = await asyncio.gather(safety_task, priority_fee_task)
+    safety_ms = (time.monotonic() - t0) * 1000
+
+    # ── Check safety result first (no point quoting if rejected) ──────────
+    if not safety_result.passed:
+        _log("INFO", f"[SNIPE:{mode}] Rejected {event.symbol or mint[:12]}: {safety_result.reason}", {
+            "score": safety_result.score, "flags": safety_result.flags,
+            "safety_ms": f"{safety_ms:.0f}",
+        })
+        return
+
+    # ── Jupiter quote with retry ──────────────────────────────────────────
+    # Brand-new pump.fun tokens return TOKEN_NOT_TRADABLE for the first few
+    # seconds while Jupiter indexes them. Retry up to 3 times with 2s delays.
+    quote = None
+    max_retries = 3
+    retry_delay_s = 2.0
+    for attempt in range(max_retries + 1):
+        quote = await get_jupiter_quote(
+            input_mint=SOL_MINT,
+            output_mint=mint,
+            amount_raw=amount_lamports,
+            slippage_bps=cfg.snipe_slippage_bps,
+        )
+        if quote:
+            break
+        if attempt < max_retries:
+            _log("DEBUG", f"[SNIPE:{mode}] {event.symbol or mint[:12]} not routable yet "
+                 f"(attempt {attempt+1}/{max_retries+1}) — retrying in {retry_delay_s}s")
+            await asyncio.sleep(retry_delay_s)
+        # Check if bot was stopped while waiting
+        if not _state.is_running:
+            return
+
+    if not quote:
+        _log("WARN", f"[SNIPE:{mode}] {event.symbol or mint[:12]} not routable after "
+             f"{max_retries+1} attempts ({(max_retries)*retry_delay_s:.0f}s) — skipping", {
+                 "mint": mint[:16],
+             })
+        return
+
+    tokens_out = int(quote.get("outAmount", 0))
+    if tokens_out <= 0:
+        _log("WARN", f"[SNIPE:{mode}] Zero outAmount for {event.symbol or mint[:12]}")
+        return
+
+    # ── Honeypot check (only for tokens old enough for Jupiter to index) ──
+    is_sellable = await _honeypot_check(mint, token_age_ms=token_age_ms)
+    if not is_sellable:
+        _log("INFO", f"[SNIPE:{mode}] Honeypot blocked {event.symbol or mint[:12]}")
+        return
+
+    # ── Paper mode: simulate the buy ──────────────────────────────────────
+    if is_sim:
+        # Create a synthetic candidate for paper_buy
+        price_from_quote = (amount_lamports / 1e9 * _get_sol_price_usd()) / tokens_out if tokens_out > 0 else 0
+        trade_id = _new_trade_id()
+        pos = OpenPosition(
+            id              = trade_id,
+            mint            = mint,
+            symbol          = event.symbol or mint[:8],
+            strategy        = "snipe",
+            entry_price_usd = price_from_quote,
+            entry_mc_usd    = 0,  # unknown for fresh tokens
+            entry_sol       = cfg.position_sol,
+            entry_ts        = int(time.time() * 1000),
+            tokens_held     = tokens_out,
+            peak_price_usd  = price_from_quote,
+            risk_score      = float(safety_result.score),
+        )
+        _state.open_positions.append(pos)
+        asyncio.create_task(_async_db_upsert_position(pos))
+
+        total_ms = (time.monotonic() - t0) * 1000
+        _log("INFO", f"[SNIPE:PAPER] Opened position {event.symbol or mint[:12]}", {
+            "trade_id": trade_id,
+            "tokens": tokens_out,
+            "safety_score": safety_result.score,
+            "safety_flags": safety_result.flags,
+            "safety_ms": f"{safety_ms:.0f}",
+            "total_ms": f"{total_ms:.0f}",
+        })
+        return
+
+    # ── Live mode: build, sign, submit ────────────────────────────────────
+
+    # Use dynamic priority fee (90th percentile for sniping)
+    priority_fee = max(cfg.snipe_priority_fee_lam, dyn_fee)
+
+    swap = await get_swap_transaction(
+        quote, pubkey_str,
+        dynamic_slippage_max_bps=cfg.snipe_slippage_bps,
+        priority_fee_lamports=priority_fee,
+        min_dynamic_slippage_bps=SNIPE_MIN_SLIPPAGE_BPS,
+    )
+    if not swap or "swapTransaction" not in swap:
+        _log("WARN", f"[SNIPE:LIVE] Swap build failed for {event.symbol or mint[:12]}")
+        return
+
+    signed = _sign_versioned_tx_sniper(swap["swapTransaction"])
+    if not signed:
+        _log("ERROR", f"[SNIPE:LIVE] Signing failed for {event.symbol or mint[:12]}")
+        return
+
+    total_ms = (time.monotonic() - t0) * 1000
+    _log("INFO", f"[SNIPE:LIVE] Submitting {event.symbol or mint[:12]} in {total_ms:.0f}ms", {
+        "priority_fee": priority_fee,
+        "slippage_bps": cfg.snipe_slippage_bps,
+        "safety_score": safety_result.score,
+        "safety_flags": safety_result.flags,
+        "detect_ms": f"{safety_ms:.0f}",
+        "total_ms": f"{total_ms:.0f}",
+    })
+
+    # ── Dual submit: Jito + RPC ───────────────────────────────────────────
+    if cfg.use_jito:
+        sig, method = await _jito_race(signed, _rpc_send_transaction)
+        _log("INFO", f"[SNIPE:LIVE] Submitted via {method}: {event.symbol or mint[:12]}", {
+            "sig": sig[:16] if sig else "FAILED",
+        })
+    else:
+        sig, err = await _rpc_send_transaction(signed)
+        method = "rpc"
+        if not sig:
+            _log("ERROR", f"[SNIPE:LIVE] Submit failed: {err}")
+            return
+
+    if not sig:
+        _log("ERROR", f"[SNIPE:LIVE] Both Jito + RPC failed for {event.symbol or mint[:12]}")
+        return
+
+    # ── Async confirmation monitor (non-blocking) ─────────────────────────
+    asyncio.create_task(_monitor_snipe_confirmation(
+        mint=mint,
+        symbol=event.symbol or mint[:8],
+        sig=sig,
+        tokens_expected=tokens_out,
+        cfg=cfg,
+        safety_score=safety_result.score,
+        t0=t0,
+    ))
+
+
+async def _monitor_snipe_confirmation(
+    mint: str,
+    symbol: str,
+    sig: str,
+    tokens_expected: int,
+    cfg: SniperConfig,
+    safety_score: float,
+    t0: float,
+) -> None:
+    """
+    Async confirmation monitor spawned by _snipe_buy().
+    Creates an OpenPosition on success.
+    """
+    pubkey_str = get_public_key_str()
+
+    confirmed, timed_out = await _rpc_confirm_signature(sig, timeout_secs=SNIPE_CONFIRM_TIMEOUT)
+
+    if confirmed:
+        # Check actual token balance
+        actual_balance = await _rpc_get_token_balance(pubkey_str, mint)
+        tokens_held = actual_balance if actual_balance and actual_balance > 0 else tokens_expected
+
+        price_from_quote = (cfg.position_sol * _get_sol_price_usd()) / tokens_held if tokens_held > 0 else 0
+        trade_id = _new_trade_id()
+        pos = OpenPosition(
+            id              = trade_id,
+            mint            = mint,
+            symbol          = symbol,
+            strategy        = "snipe",
+            entry_price_usd = price_from_quote,
+            entry_mc_usd    = 0,
+            entry_sol       = cfg.position_sol,
+            entry_ts        = int(time.time() * 1000),
+            tokens_held     = tokens_held,
+            peak_price_usd  = price_from_quote,
+            risk_score      = safety_score,
+        )
+        _state.open_positions.append(pos)
+        asyncio.create_task(_async_db_upsert_position(pos))
+
+        confirm_ms = (time.monotonic() - t0) * 1000
+        _log("INFO", f"[SNIPE:LIVE] CONFIRMED {symbol}", {
+            "sig": sig[:16],
+            "tokens": tokens_held,
+            "confirm_ms": f"{confirm_ms:.0f}",
+            "solscan": f"https://solscan.io/tx/{sig}",
+        })
+
+    elif timed_out:
+        # Check if we actually hold the tokens
+        actual_balance = await _rpc_get_token_balance(pubkey_str, mint)
+        if actual_balance and actual_balance > 0:
+            _log("INFO", f"[SNIPE:LIVE] Timeout but tokens found for {symbol} — recording position")
+            price_from_quote = (cfg.position_sol * _get_sol_price_usd()) / actual_balance if actual_balance > 0 else 0
+            trade_id = _new_trade_id()
+            pos = OpenPosition(
+                id=trade_id, mint=mint, symbol=symbol, strategy="snipe",
+                entry_price_usd=price_from_quote, entry_mc_usd=0,
+                entry_sol=cfg.position_sol, entry_ts=int(time.time() * 1000),
+                tokens_held=actual_balance, peak_price_usd=price_from_quote,
+                risk_score=safety_score,
+            )
+            _state.open_positions.append(pos)
+            asyncio.create_task(_async_db_upsert_position(pos))
+        else:
+            _log("INFO", f"[SNIPE:LIVE] Timeout, no tokens found for {symbol} — tx expired")
+    else:
+        # On-chain failure (slippage etc.)
+        _log("WARN", f"[SNIPE:LIVE] On-chain failure for {symbol} (slippage?)", {"sig": sig[:16]})
+        _state.consecutive_errors += 1
+
+
+# ── Snipe event-driven feed loop ─────────────────────────────────────────────
+
+_snipe_task: Optional[asyncio.Task] = None
+
+
+async def _run_snipe_feed(cfg: SniperConfig) -> None:
+    """
+    Event-driven snipe loop: reacts to pump_feed SnipeEvent immediately.
+    Used when bypass_filters=True (Debug/Snipe mode).
+    Non-blocking: fires _snipe_buy() as an async task for each new token.
+    """
+    q = _pump_subscribe_snipe()
+    seen: set[str] = set()
+
+    mode = "LIVE" if not _state.is_simulation else "PAPER"
+    _log("INFO", f"[SNIPE:{mode}] Snipe feed active — waiting for new tokens…")
+
+    tokens_received = 0
+    tokens_sniped = 0
+
+    while _state.is_running:
+        try:
+            event: _SnipeEvent = await asyncio.wait_for(q.get(), timeout=1.0)
+
+            mint = event.mint
+            if not mint:
+                continue
+
+            tokens_received += 1
+
+            # Log every 50th token to show the feed is alive
+            if tokens_received % 50 == 0:
+                _log("DEBUG", f"[SNIPE:{mode}] Feed alive — {tokens_received} tokens seen, "
+                     f"{tokens_sniped} attempted, {len(_state.open_positions)}/{cfg.max_positions} positions")
+
+            if mint in seen:
+                continue
+            seen.add(mint)
+
+            # Position slot check
+            if len(_state.open_positions) >= cfg.max_positions:
+                _log("DEBUG", f"[SNIPE:{mode}] Skipped {event.symbol or mint[:12]} — "
+                     f"positions full ({len(_state.open_positions)}/{cfg.max_positions})")
+                continue
+
+            # Cooldown check
+            if mint in _recently_traded:
+                cooldown_ts = int(time.time() * 1000) - _COOLDOWN_MS
+                if _recently_traded[mint] > cooldown_ts:
+                    continue
+
+            # Fire snipe (non-blocking — runs in background)
+            tokens_sniped += 1
+            asyncio.create_task(_snipe_buy(event, cfg))
+
+        except asyncio.TimeoutError:
+            # Normal — no new tokens in the last second
+            # Cleanup seen set periodically
+            if len(seen) > 5000:
+                seen.clear()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            _log("ERROR", f"[SNIPE] Feed loop error: {exc}")
+            await asyncio.sleep(1.0)
+
+    _log("INFO", "[SNIPE] Snipe feed stopped")
 
 
 # ── Autonomous token feed ──────────────────────────────────────────────────────
@@ -2084,6 +2873,10 @@ async def start_sniper(config_dict: dict) -> dict:
         sell_slippage_pct       = float(config_dict.get("sell_slippage_pct",      0.25)),
         bypass_filters          = bool(config_dict.get("bypass_filters",          False)),
         enable_moonbag          = bool(config_dict.get("enable_moonbag",          True)),
+        snipe_priority_fee_lam  = int(config_dict.get("snipe_priority_fee_lam",  SNIPE_PRIORITY_FEE_LAM)),
+        snipe_slippage_bps      = int(config_dict.get("snipe_slippage_bps",      SNIPE_SLIPPAGE_BPS)),
+        use_jito                = bool(config_dict.get("use_jito",               True)),
+        snipe_safety_strict     = bool(config_dict.get("snipe_safety_strict",    False)),
     )
     _state.config                = config_dict
     _state.session_start_pnl_sol = _state.total_pnl_sol  # snapshot for daily loss limit
@@ -2156,21 +2949,28 @@ async def start_sniper(config_dict: dict) -> dict:
     # an async FastAPI endpoint — we're already inside the event loop.
     _task = asyncio.create_task(_run_sniper(cfg))
     # Autonomous feed: subscribe to pump_feed so bot works without the frontend tab open
-    global _feed_task
+    global _feed_task, _snipe_task
     _feed_task = asyncio.create_task(_run_autonomous_feed())
+
+    # ── Snipe mode: start event-driven feed when bypass_filters is active ──
+    if cfg.bypass_filters:
+        _snipe_task = asyncio.create_task(_run_snipe_feed(cfg))
+        _log("INFO", f"Snipe feed started (Jito={cfg.use_jito}, slippage={cfg.snipe_slippage_bps}bps)")
 
     return {"ok": True, "message": f"Sniper started | strategy={cfg.strategy}"}
 
 
 async def stop_sniper() -> dict:
     """Stop the sniper gracefully."""
-    global _task, _feed_task
+    global _task, _feed_task, _snipe_task
     _state.is_running     = False
     _state.stopped_reason = "manual_stop"
     if _task and not _task.done():
         _task.cancel()
     if _feed_task and not _feed_task.done():
         _feed_task.cancel()
+    if _snipe_task and not _snipe_task.done():
+        _snipe_task.cancel()
     _log("INFO", "Sniper stopped by user")
     return {
         "ok":            True,

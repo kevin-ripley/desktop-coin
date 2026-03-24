@@ -14,6 +14,7 @@ Run from backend/ directory:
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -21,6 +22,37 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
+
+# ── Quiet noisy access logs ───────────────────────────────────────────────
+# Suppress high-frequency polling endpoints that flood the terminal.
+# Errors (4xx/5xx) for these routes still show. Other routes log normally.
+
+_NOISY_PATHS = {
+    "/api/hype/trade",
+    "/api/sniper/status",
+    "/api/sniper/logs",
+    "/api/sniper/candidates",
+    "/api/bot/status",
+    "/api/bot/logs",
+    "/api/health",
+}
+
+
+class _QuietAccessFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        # Keep all non-200 responses visible (errors, 422s, etc.)
+        if "200 OK" not in msg:
+            return True
+        # Suppress 200 OK for noisy polling endpoints
+        for path in _NOISY_PATHS:
+            if path in msg:
+                return False
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietAccessFilter())
 
 # Load .env first, then .env.local overrides (local settings take precedence)
 load_dotenv()

@@ -141,15 +141,24 @@ async def get_jupiter_quote(
                     # Only log verbosely on the last endpoint — Metis 400s are
                     # expected for many tokens (falls back to public Jupiter)
                     if is_last:
-                        print(f"[jupiter] quote 400 Bad Request from {ep}")
-                        print(f"[jupiter]   full URL: {resp.request.url}")
-                        print(f"[jupiter]   body:     {resp.text[:500]}")
+                        body = resp.text[:500]
+                        # Suppress known non-error 400s:
+                        # TOKEN_NOT_TRADABLE — brand-new pump.fun tokens not indexed yet
+                        # NO_ROUTES_FOUND — dust/rugged tokens with no liquidity
+                        if "TOKEN_NOT_TRADABLE" in body or "NO_ROUTES_FOUND" in body:
+                            pass  # silent — callers handle these gracefully
+                        else:
+                            print(f"[jupiter] quote 400 Bad Request from {ep}")
+                            print(f"[jupiter]   full URL: {resp.request.url}")
+                            print(f"[jupiter]   body:     {body}")
                 else:
                     print(f"[jupiter] quote HTTP {resp.status_code} from {ep}: {resp.text[:300]}")
                 continue
             data = resp.json()
             if "error" in data:
-                print(f"[jupiter] quote error from {ep}: {data['error']}")
+                err_msg = str(data["error"])
+                if "TOKEN_NOT_TRADABLE" not in err_msg and "No routes found" not in err_msg:
+                    print(f"[jupiter] quote error from {ep}: {err_msg}")
                 continue
             return data
         except Exception as exc:
