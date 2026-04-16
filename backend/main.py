@@ -70,7 +70,8 @@ from .routers import bot as bot_router
 from .routers import sniper as sniper_router
 from .routers import hype as hype_router
 from .routers import strategy_lab as strategy_lab_router
-from .services import rug_gate_service
+from .routers import trade_coach as trade_coach_router
+
 from .services.bot_keypair import load_or_generate
 from .services.bot_jupiter import _CLIENT as _jupiter_client
 from .services.bot_rpc import _RPC_CLIENT as _rpc_client
@@ -108,8 +109,6 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     load_or_generate()
     # Seed rug template library (idempotent — skips if already seeded)
     seed_rug_templates()
-    # Try to load the GradientBoosting rug gate (non-fatal if missing)
-    rug_gate_service.load_detector()
     # Start dual token feed (Helius primary + pumpportal supplemental)
     start_feed()
     yield
@@ -154,6 +153,7 @@ app.include_router(bot_router.router)
 app.include_router(sniper_router.router)
 app.include_router(hype_router.router)
 app.include_router(strategy_lab_router.router)
+app.include_router(trade_coach_router.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────
@@ -161,3 +161,19 @@ app.include_router(strategy_lab_router.router)
 @app.get("/api/health", tags=["health"])
 def health() -> dict:
     return {"status": "ok", "service": "desktopcoin-ml"}
+
+
+@app.get("/api/health/services", tags=["health"])
+def health_services() -> dict:
+    """Detailed health report for all external service connections."""
+    from .services.pump_feed import get_status as feed_status
+    from .services.bot_rpc import get_rpc_health
+    from .services.birdeye_client import get_pricing_health
+    from .services.dex_discovery import get_discovery_health
+    return {
+        "status": "ok",
+        "feeds": feed_status(),
+        "rpc": get_rpc_health(),
+        "pricing": get_pricing_health(),
+        "discovery": get_discovery_health(),
+    }

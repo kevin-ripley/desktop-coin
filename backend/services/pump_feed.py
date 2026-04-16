@@ -37,7 +37,14 @@ import re
 
 import httpx
 
+from .resilience import backoff_with_jitter, EndpointMetrics
+
 logger = logging.getLogger("pump_feed")
+
+# Metrics for feed health monitoring
+_helius_metrics = EndpointMetrics(name="helius_ws")
+_pumpportal_metrics = EndpointMetrics(name="pumpportal_ws")
+_helius_rpc_metrics = EndpointMetrics(name="helius_rpc")
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -214,18 +221,29 @@ async def _rpc_post(client: httpx.AsyncClient, method: str, params: list) -> Any
     return resp.json().get("result")
 
 
-async def _fetch_transaction(sig: str) -> Optional[dict]:
-    """Fetch a confirmed transaction from Helius RPC."""
-    try:
-        async with httpx.AsyncClient() as client:
-            result = await _rpc_post(client, "getTransaction", [
-                sig,
-                {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0},
-            ])
-        return result
-    except Exception as exc:
-        logger.debug("getTransaction %s failed: %s", sig[:16], exc)
-        return None
+async def _fetch_transaction(sig: str, max_retries: int = 2) -> Optional[dict]:
+    """Fetch a confirmed transaction from Helius RPC with retry."""
+    for attempt in range(max_retries + 1):
+        t0 = time.monotonic()
+        try:
+            async with httpx.AsyncClient() as client:
+                result = await _rpc_post(client, "getTransaction", [
+                    sig,
+                    {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0},
+                ])
+            latency = (time.monotonic() - t0) * 1000
+            _helius_rpc_metrics.record_request(True, latency)
+            return result
+        except Exception as exc:
+            latency = (time.monotonic() - t0) * 1000
+            _helius_rpc_metrics.record_request(False, latency, type(exc).__name__)
+            if attempt < max_retries:
+                delay = backoff_with_jitter(attempt, base=0.5, max_delay=4.0)
+                logger.debug("getTransaction %s failed: %s — retrying in %.1fs", sig[:16], exc, delay)
+                await asyncio.sleep(delay)
+            else:
+                logger.warning("getTransaction %s failed after %d attempts: %s", sig[:16], max_retries + 1, exc)
+    return None
 
 
 def _parse_pump_create(tx: dict, sig: str) -> Optional[TokenEvent]:
@@ -299,7 +317,7 @@ async def _helius_feed() -> None:
     """
     import websockets  # lazy import — only needed at runtime
 
-    backoff = 1.0
+    reconnect_attempt = 0
     while True:
         try:
             logger.info("Connecting to Helius logsSubscribe…")
@@ -320,7 +338,8 @@ async def _helius_feed() -> None:
                 })
                 await ws.send(subscribe_msg)
                 logger.info("Helius logsSubscribe active (processed commitment)")
-                backoff = 1.0  # reset on successful connect
+                reconnect_attempt = 0  # reset on successful connect
+                _helius_metrics.record_request(True, 0)
 
                 async for raw_msg in ws:
                     try:
@@ -341,10 +360,6 @@ async def _helius_feed() -> None:
                             continue
 
                         # ── FAST PATH: broadcast snipe event immediately ──
-                        # Extract mint from logs without fetching the full tx.
-                        # NOTE: This often fails because pump.fun program logs
-                        # don't contain base58 addresses in plain text. The slow
-                        # path below is the reliable fallback.
                         fast_mint, fast_dev = _parse_mint_from_logs(value)
                         if fast_mint:
                             _broadcast_snipe(SnipeEvent(
@@ -356,17 +371,17 @@ async def _helius_feed() -> None:
                             logger.debug("Fast path extracted mint %s", fast_mint[:8])
 
                         # ── SLOW PATH: fetch full tx → snipe channel + normal ──
-                        # Snipe channel gets a second broadcast from here (dedup
-                        # handles it if fast path already fired for same mint)
                         asyncio.create_task(_process_helius_sig(sig))
 
                     except Exception as exc:
                         logger.debug("Helius msg parse error: %s", exc)
 
         except Exception as exc:
-            logger.warning("Helius WS disconnected: %s — retrying in %.0fs", exc, backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, MAX_BACKOFF_S)
+            delay = backoff_with_jitter(reconnect_attempt, base=1.0, max_delay=MAX_BACKOFF_S)
+            _helius_metrics.record_request(False, 0, str(exc))
+            logger.warning("Helius WS disconnected: %s — retrying in %.1fs (attempt %d)", exc, delay, reconnect_attempt + 1)
+            await asyncio.sleep(delay)
+            reconnect_attempt += 1
 
 
 async def _process_helius_sig(sig: str) -> None:
@@ -405,7 +420,7 @@ async def _pumpportal_feed() -> None:
     """
     import websockets
 
-    backoff = 1.0
+    reconnect_attempt = 0
     while True:
         try:
             logger.info("Connecting to pumpportal.fun WS…")
@@ -416,7 +431,8 @@ async def _pumpportal_feed() -> None:
             ) as ws:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
                 logger.info("pumpportal.fun feed active")
-                backoff = 1.0
+                reconnect_attempt = 0
+                _pumpportal_metrics.record_request(True, 0)
 
                 async for raw_msg in ws:
                     try:
@@ -472,9 +488,11 @@ async def _pumpportal_feed() -> None:
                         logger.debug("pumpportal parse error: %s", exc)
 
         except Exception as exc:
-            logger.warning("pumpportal WS disconnected: %s — retrying in %.0fs", exc, backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, MAX_BACKOFF_S)
+            delay = backoff_with_jitter(reconnect_attempt, base=1.0, max_delay=MAX_BACKOFF_S)
+            _pumpportal_metrics.record_request(False, 0, str(exc))
+            logger.warning("pumpportal WS disconnected: %s — retrying in %.1fs (attempt %d)", exc, delay, reconnect_attempt + 1)
+            await asyncio.sleep(delay)
+            reconnect_attempt += 1
 
 
 # ── Feed state ────────────────────────────────────────────────────────────────
@@ -524,4 +542,9 @@ def get_status() -> dict:
         "snipe_subscriber_count": len(_snipe_subscribers),
         "snipe_seen_count":  len(_snipe_seen),
         "helius_key_set":    bool(HELIUS_KEY),
+        "metrics": {
+            "helius_ws": _helius_metrics.get_stats(),
+            "pumpportal_ws": _pumpportal_metrics.get_stats(),
+            "helius_rpc": _helius_rpc_metrics.get_stats(),
+        },
     }

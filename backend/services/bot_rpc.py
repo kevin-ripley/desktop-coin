@@ -10,18 +10,36 @@ Solana client dependencies beyond httpx.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import logging
 import os
 import time
 from typing import Optional
 
 import httpx
 
+from .resilience import CircuitBreaker, EndpointMetrics, backoff_with_jitter
+
+logger = logging.getLogger("bot_rpc")
+
 # Shared client — reuses connections to the Solana RPC endpoint
 _RPC_CLIENT = httpx.AsyncClient(
     timeout=httpx.Timeout(connect=1.5, read=4.0, write=3.0, pool=0.5),
     limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
 )
+
+# Circuit breaker for the RPC endpoint
+_cb_rpc = CircuitBreaker(name="solana_rpc", failure_threshold=10, cooldown_seconds=15.0)
+_metrics = EndpointMetrics(name="solana_rpc")
+
+# Methods that are safe to retry (read-only, idempotent)
+_RETRYABLE_METHODS = frozenset({
+    "getLatestBlockhash", "getBalance", "getSignatureStatuses",
+    "getTokenAccountsByOwner", "getTokenLargestAccounts",
+    "getTokenSupply", "getSignaturesForAddress", "getTransaction",
+    "getAccountInfo", "getRecentPrioritizationFees",
+})
 
 
 # ── Endpoint ──────────────────────────────────────────────────────────────
@@ -41,17 +59,79 @@ def get_rpc_url() -> str:
     return "https://api.devnet.solana.com"
 
 
-# ── Low-level RPC call ─────────────────────────────────────────────────────
+# ── Low-level RPC call with retry ─────────────────────────────────────────
 
-async def _rpc(method: str, params: list) -> Optional[dict]:
+async def _rpc(method: str, params: list, max_retries: int | None = None) -> Optional[dict]:
+    """
+    Make a JSON-RPC call with automatic retry for read-only methods.
+
+    Write methods (sendTransaction) are NOT retried to avoid double-submission.
+    Read methods get up to max_retries attempts with exponential backoff + jitter.
+    """
+    if max_retries is None:
+        max_retries = 2 if method in _RETRYABLE_METHODS else 0
+
+    if not _cb_rpc.allow_request():
+        logger.debug("[rpc.%s] circuit breaker open — fast-failing", method)
+        return None
+
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    try:
-        resp = await _RPC_CLIENT.post(get_rpc_url(), json=payload)
-        if resp.is_success:
-            return resp.json()
-    except Exception:
-        pass
+
+    for attempt in range(max_retries + 1):
+        t0 = time.monotonic()
+        try:
+            resp = await _RPC_CLIENT.post(get_rpc_url(), json=payload)
+            latency = (time.monotonic() - t0) * 1000
+
+            if resp.status_code == 429:
+                _cb_rpc.record_failure()
+                _metrics.record_request(False, latency, "429")
+                if attempt < max_retries:
+                    delay = backoff_with_jitter(attempt, base=1.0, max_delay=10.0)
+                    logger.warning("[rpc.%s] 429 rate limited — retrying in %.1fs (%d/%d)", method, delay, attempt + 1, max_retries + 1)
+                    await asyncio.sleep(delay)
+                    continue
+                logger.error("[rpc.%s] 429 after %d attempts", method, max_retries + 1)
+                return None
+
+            if resp.is_success:
+                _cb_rpc.record_success()
+                _metrics.record_request(True, latency)
+                return resp.json()
+
+            # Non-retryable HTTP error
+            _cb_rpc.record_failure()
+            _metrics.record_request(False, latency, f"HTTP {resp.status_code}")
+            logger.warning("[rpc.%s] HTTP %d", method, resp.status_code)
+            return None
+
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc:
+            latency = (time.monotonic() - t0) * 1000
+            _cb_rpc.record_failure()
+            _metrics.record_request(False, latency, type(exc).__name__)
+            if attempt < max_retries:
+                delay = backoff_with_jitter(attempt, base=0.5, max_delay=5.0)
+                logger.warning("[rpc.%s] %s — retrying in %.1fs (%d/%d)", method, type(exc).__name__, delay, attempt + 1, max_retries + 1)
+                await asyncio.sleep(delay)
+            else:
+                logger.error("[rpc.%s] %s after %d attempts", method, type(exc).__name__, max_retries + 1)
+        except Exception as exc:
+            latency = (time.monotonic() - t0) * 1000
+            _cb_rpc.record_failure()
+            _metrics.record_request(False, latency, str(exc))
+            logger.error("[rpc.%s] unexpected: %s", method, exc)
+            return None
+
     return None
+
+
+def get_rpc_health() -> dict:
+    """Return health stats for the Solana RPC connection."""
+    return {
+        "circuit_breaker": _cb_rpc.get_stats(),
+        "metrics": _metrics.get_stats(),
+        "endpoint": get_rpc_url()[:40] + "...",
+    }
 
 
 # ── Public helpers ─────────────────────────────────────────────────────────
@@ -294,4 +374,77 @@ async def get_account_info(pubkey: str, commitment: str = "processed") -> Option
     ])
     if result and "result" in result:
         return result["result"].get("value")
+    return None
+
+
+# ── Token holder analysis ──────────────────────────────────────────────────
+
+
+async def get_token_largest_accounts(mint: str) -> list[dict]:
+    """
+    Solana getTokenLargestAccounts — returns the top 20 token holders.
+    Each entry: {"address": str, "amount": int, "decimals": int, "uiAmount": float}
+    """
+    result = await _rpc("getTokenLargestAccounts", [mint])
+    if result is None:
+        return []
+    accounts = (result.get("result") or {}).get("value") or []
+    holders = []
+    for acc in accounts:
+        holders.append({
+            "address":   acc.get("address", ""),
+            "amount":    int(acc.get("amount", "0")),
+            "decimals":  int(acc.get("decimals", 0)),
+            "uiAmount":  float(acc.get("uiAmount", 0) or 0),
+        })
+    return holders
+
+
+async def get_token_supply(mint: str) -> int:
+    """Return total supply in base units, or 0 on error.
+    Tries getTokenSupply first, falls back to getAccountInfo parsed mint data."""
+    # Primary: getTokenSupply
+    result = await _rpc("getTokenSupply", [mint])
+    if result and "result" in result:
+        val = (result["result"].get("value") or {}).get("amount", "0")
+        supply = int(val)
+        if supply > 0:
+            return supply
+    # Fallback: parse mint account info (works for pump.fun bonding curve tokens)
+    info = await get_account_info(mint, "confirmed")
+    if info:
+        parsed = (info.get("data") or {}).get("parsed") or {}
+        mint_info = parsed.get("info") or {}
+        supply_str = mint_info.get("supply", "0")
+        supply = int(supply_str)
+        if supply > 0:
+            return supply
+    return 0
+
+
+async def get_signatures_for_address(
+    address: str, limit: int = 20, before: str | None = None,
+) -> list[dict]:
+    """
+    Solana getSignaturesForAddress — returns recent transaction signatures.
+    Each entry: {"signature": str, "slot": int, "blockTime": int|None, "err": ..., ...}
+    Results are ordered newest-first by default.
+    """
+    params: list = [address, {"limit": limit}]
+    if before:
+        params[1]["before"] = before
+    result = await _rpc("getSignaturesForAddress", params)
+    if result and "result" in result:
+        return result["result"] or []
+    return []
+
+
+async def get_parsed_transaction(signature: str) -> dict | None:
+    """Fetch a fully parsed transaction by signature."""
+    result = await _rpc("getTransaction", [
+        signature,
+        {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0},
+    ])
+    if result and "result" in result:
+        return result["result"]
     return None
