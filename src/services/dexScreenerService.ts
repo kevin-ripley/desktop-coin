@@ -240,6 +240,26 @@ export async function enrichFeaturesFromDex(
     devExitScore = Math.min(1, (1 - buyPressureH1) * Math.abs(maxDrawdown1h / 100));
   }
 
+  // devDumpPct24h: estimate dev sell-off from sell dominance + dev hold context.
+  // When devHoldPct is known and sell pressure is dominant (>60% sells in h1),
+  // we estimate what fraction of dev holdings were likely sold based on the
+  // sell-side volume relative to market cap.
+  // This is a proxy — true wallet-level tracking would require Helius/RPC.
+  let devDumpPct24h = feats.devDumpPct24h;
+  if (devDumpPct24h == null && feats.devHoldPct != null && feats.devHoldPct > 0) {
+    const sellPressure = (h1Buys + h1Sells) > 0 ? h1Sells / (h1Buys + h1Sells) : 0;
+    if (sellPressure > 0.6 && volumeH1usd !== null && marketCapUsd > 0) {
+      // Estimate: if sells dominate, the sell volume as % of dev's share of MC
+      const devShareUsd = marketCapUsd * (feats.devHoldPct / 100);
+      if (devShareUsd > 0) {
+        // Conservative: only attribute the excess sell-side to dev (above 50/50 baseline)
+        const excessSellRatio = sellPressure - 0.5;
+        const estimatedDevSellUsd = volumeH1usd * excessSellRatio;
+        devDumpPct24h = Math.min(100, (estimatedDevSellUsd / devShareUsd) * 100);
+      }
+    }
+  }
+
   // holderGrowth24h: buy-acceleration ratio as a proxy for wallet growth.
   // Compares the h1 buy rate vs the 6h average buy rate (h6Buys / 6).
   // Positive = buyers accelerating (more wallets entering); negative = decelerating.
@@ -263,6 +283,7 @@ export async function enrichFeaturesFromDex(
     holderCount,
     dexBoostActive,
     liquidityRemovedPct24h,
+    devDumpPct24h,
     priorLaunchMaxMcap,
     priceChangeM5,
     priceChangeH1,

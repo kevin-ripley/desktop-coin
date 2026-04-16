@@ -177,8 +177,8 @@ export function coinToFeatures(coin: Coin): EngineFeatures {
     top10HolderPct: coin.top10 === -1 ? null : coin.top10,
     devHoldPct: coin.devHold === -1 ? null : coin.devHold,
     holderCount: null,
-    devDumpPct24h: null,
-    liquidityRemovedPct24h: null,
+    devDumpPct24h: null, // populated by dexScreenerService enrichment
+    liquidityRemovedPct24h: null, // populated by dexScreenerService LP cache
 
     // Behavioral
     ageMinutes: coin.age,

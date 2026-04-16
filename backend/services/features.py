@@ -48,9 +48,14 @@ FEATURE_NAMES: list[str] = [
     "age_bucket",               # 0=<5min, 1=5-60min, 2=1-24h, 3=>24h
     "mcap_bucket",              # 0=<10k, 1=10-100k, 2=100k-1M, 3=>1M
     "reply_has_activity",       # reply_count > 5 as 0/1
+    # New features (DES-4: signal engine improvement)
+    "dev_dump_pct_24h",         # % of supply sold by dev in 24h (formerly dormant)
+    "liquidity_removed_pct_24h",  # % of liquidity removed in 24h (formerly dormant)
+    "volatility_1h",            # hourly price volatility %
+    "dev_top10_ratio",          # dev_hold_pct / top10_holder_pct — insider concentration
 ]
 
-assert len(FEATURE_NAMES) == 27, "FEATURE_NAMES length mismatch"
+assert len(FEATURE_NAMES) == 31, "FEATURE_NAMES length mismatch"
 
 NAN = float("nan")
 
@@ -72,7 +77,7 @@ def _log1p(val: float | None, default: float | None = None) -> float:
 
 
 def extract_features(feats: EngineFeaturesSchema) -> np.ndarray:
-    """Return a (27,) float32 array for one coin."""
+    """Return a (31,) float32 array for one coin."""
 
     dev_hold = feats.dev_hold_pct   # may be None
     top10    = feats.top10_holder_pct  # may be None
@@ -145,11 +150,17 @@ def extract_features(feats: EngineFeaturesSchema) -> np.ndarray:
         age_bucket,        # 24
         mcap_bucket,       # 25
         reply_has_activity, # 26
+        # New features (DES-4)
+        feats.dev_dump_pct_24h if feats.dev_dump_pct_24h is not None else NAN,  # 27
+        feats.liquidity_removed_pct_24h if feats.liquidity_removed_pct_24h is not None else NAN,  # 28
+        feats.volatility_1h if feats.volatility_1h is not None else NAN,  # 29
+        # dev/top10 insider ratio: high = dev dominates the top10
+        (dev_hold / top10 if top10 > 0 else NAN) if (dev_hold is not None and top10 is not None) else NAN,  # 30
     ]
 
     return np.array(vec, dtype=np.float32)
 
 
 def features_to_matrix(features_list: list[EngineFeaturesSchema]) -> np.ndarray:
-    """Stack a list of feature schemas into a (N, 27) matrix."""
+    """Stack a list of feature schemas into a (N, 31) matrix."""
     return np.vstack([extract_features(f) for f in features_list])
