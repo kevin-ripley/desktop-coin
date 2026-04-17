@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "saved_at": "2026-03-24T05:56:34.700588",
+  "metrics": {
+    "total_return_pct": -17.8805,
+    "final_balance_sol": 8.211949,
+    "sharpe_ratio": -1.1802,
+    "max_drawdown_pct": -36.6131,
+    "win_rate": 0.1111,
+    "num_trades": 18,
+    "num_closed_trades": 9,
+    "baseline_return_pct": -71.3976
+  }
+}

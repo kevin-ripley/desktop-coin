@@ -7,8 +7,6 @@
  * gracefully when the backend is not running.
  */
 
-import type { EngineFeatures } from '../engine/types';
-
 const BACKEND =
   (import.meta.env.VITE_BACKEND_URL as string | undefined) ?? 'http://localhost:8000';
 
@@ -20,76 +18,23 @@ function fetchWithTimeout(
   return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 }
 
-// ── Rug gate ───────────────────────────────────────────────────────────────
-
-export interface RugGateResult {
-  is_rug: boolean;
-  probability: number;
-  threshold: number;
-  model_available: boolean;
-}
-
-/** Map enriched EngineFeatures to the flat dict the rug gate expects. */
-function buildRugGateFeatures(f: EngineFeatures): Record<string, unknown> {
-  return {
-    market_cap_usd:         f.marketCapUsd,
-    market_cap:             f.marketCapUsd,
-    holder_count:           f.holderCount,
-    top10_holder_pct:       f.top10HolderPct,
-    buy_pressure:           f.buyPressureH1,
-    buy_pressure_h1:        f.buyPressureH1,
-    volatility_score:       f.volatility1h,
-    volatility_1h:          f.volatility1h,
-    volume_24h:             f.volumeH1usd,
-    volume_5m:              f.volume5m,
-    dev_volume_24h:         f.devExitScore ?? 0,   // proxy: exit-score as dev pressure
-    cluster_concentration:  f.clusterConcentration ?? 0,
-    launch_velocity:        f.launchVelocityScore  ?? 0,
-    // Fields the rug detector uses that aren't directly in EngineFeatures
-    bonding_progress:       0,
-    buys_24h:               0,
-    sells_24h:              0,
-    quality_score:          0,
-    price_usd:              0,
-    liquidity:              0,
-    sentiment:              'neutral',
-  };
-}
-
-export async function getRugGatePrediction(
-  mintAddress: string,
-  features: EngineFeatures,
-): Promise<RugGateResult | null> {
-  try {
-    const res = await fetchWithTimeout(
-      `${BACKEND}/api/strategy-lab/rug-gate`,
-      {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({
-          mint_address: mintAddress,
-          features:     buildRugGateFeatures(features),
-        }),
-      },
-    );
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
-}
-
-export async function getRugGateStatus(): Promise<{ model_available: boolean } | null> {
-  try {
-    const res = await fetchWithTimeout(`${BACKEND}/api/strategy-lab/rug-gate/status`);
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
-}
-
 // ── Backtest ───────────────────────────────────────────────────────────────
+
+export interface BacktestConfig {
+  initial_balance: number;
+  max_position_size: number;
+  stop_loss_pct: number;
+  slippage_pct: number;
+  fee_pct: number;
+}
+
+export const DEFAULT_BACKTEST_CONFIG: BacktestConfig = {
+  initial_balance: 10.0,
+  max_position_size: 0.25,
+  stop_loss_pct: 0.10,
+  slippage_pct: 0.01,
+  fee_pct: 0.0025,
+};
 
 export interface TradeLogEntry {
   type:       string;
@@ -109,21 +54,74 @@ export interface BacktestResult {
   num_trades:        number;
   num_closed_trades: number;
   trade_log:         TradeLogEntry[];
+  portfolio_values?: number[];
+  timestamps?:       number[];
+  baseline_return_pct?: number;
+  baseline_portfolio_values?: number[];
+}
+
+export interface SplitBacktestResult {
+  in_sample:      BacktestResult;
+  out_of_sample:  BacktestResult | { error: string };
 }
 
 export async function runBacktest(
   tokens: string[],
   lookbackHours = 168,
+  config?: Partial<BacktestConfig>,
 ): Promise<BacktestResult | null> {
   try {
+    const body: Record<string, unknown> = { tokens, lookback_hours: lookbackHours };
+    if (config) {
+      if (config.initial_balance !== undefined) body.initial_balance = config.initial_balance;
+      if (config.max_position_size !== undefined) body.max_position_size = config.max_position_size;
+      if (config.stop_loss_pct !== undefined) body.stop_loss_pct = config.stop_loss_pct;
+      if (config.slippage_pct !== undefined) body.slippage_pct = config.slippage_pct;
+      if (config.fee_pct !== undefined) body.fee_pct = config.fee_pct;
+    }
     const res = await fetchWithTimeout(
       `${BACKEND}/api/strategy-lab/backtest`,
       {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ tokens, lookback_hours: lookbackHours }),
+        body:    JSON.stringify(body),
       },
       60_000, // backtest can be slow
+    );
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function runBacktestSplit(
+  tokens: string[],
+  lookbackHours = 168,
+  splitPct = 0.7,
+  config?: Partial<BacktestConfig>,
+): Promise<SplitBacktestResult | null> {
+  try {
+    const body: Record<string, unknown> = {
+      tokens,
+      lookback_hours: lookbackHours,
+      split_pct: splitPct,
+    };
+    if (config) {
+      if (config.initial_balance !== undefined) body.initial_balance = config.initial_balance;
+      if (config.max_position_size !== undefined) body.max_position_size = config.max_position_size;
+      if (config.stop_loss_pct !== undefined) body.stop_loss_pct = config.stop_loss_pct;
+      if (config.slippage_pct !== undefined) body.slippage_pct = config.slippage_pct;
+      if (config.fee_pct !== undefined) body.fee_pct = config.fee_pct;
+    }
+    const res = await fetchWithTimeout(
+      `${BACKEND}/api/strategy-lab/backtest/split`,
+      {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify(body),
+      },
+      90_000,
     );
     if (!res.ok) return null;
     return await res.json();
@@ -145,27 +143,82 @@ export async function getCurrentStrategy(): Promise<string | null> {
   }
 }
 
-export async function saveStrategy(code: string): Promise<boolean> {
+export async function saveStrategy(code: string): Promise<{ ok: boolean; error?: string }> {
   try {
     const res = await fetchWithTimeout(`${BACKEND}/api/strategy-lab/strategy`, {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({ code }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data.detail ?? `HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Network error' };
+  }
+}
+
+// ── Strategy versioning ───────────────────────────────────────────────────
+
+export interface StrategyVersion {
+  version:  number;
+  saved_at: string;
+  metrics:  Omit<BacktestResult, 'trade_log' | 'portfolio_values' | 'timestamps'> | null;
+  has_code: boolean;
+}
+
+export async function getStrategyVersions(): Promise<StrategyVersion[]> {
+  try {
+    const res = await fetchWithTimeout(`${BACKEND}/api/strategy-lab/strategy/versions`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return data.versions ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function restoreStrategyVersion(version: number): Promise<boolean> {
+  try {
+    const res = await fetchWithTimeout(
+      `${BACKEND}/api/strategy-lab/strategy/restore/${version}`,
+      { method: 'POST' },
+    );
     return res.ok;
   } catch {
     return false;
   }
 }
 
+export async function getStrategyVersionCode(version: number): Promise<string | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${BACKEND}/api/strategy-lab/strategy/version/${version}`,
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.code ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // ── Optimizer ─────────────────────────────────────────────────────────────
+
+export type OptimizationTarget = 'sharpe' | 'win_rate' | 'total_return' | 'min_drawdown';
 
 export interface OptimizerStatus {
   running:            boolean;
   current_iteration:  number;
   total_iterations:   number;
   model:              string;
-  last_metrics:       Omit<BacktestResult, 'trade_log'> | null;
+  target:             OptimizationTarget;
+  last_metrics:       Omit<BacktestResult, 'trade_log' | 'portfolio_values' | 'timestamps'> | null;
+  best_metrics:       Omit<BacktestResult, 'trade_log' | 'portfolio_values' | 'timestamps'> | null;
+  best_iteration:     number;
+  last_error:         string | null;
   logs:               string[];
   started_at:         string | null;
   stopped_at:         string | null;
@@ -174,7 +227,8 @@ export interface OptimizerStatus {
 export async function startOptimizer(
   iterations: number,
   tokens: string[],
-  model = 'qwen2.5-coder:latest',
+  model = 'llama3.2',
+  target: OptimizationTarget = 'sharpe',
 ): Promise<boolean> {
   try {
     const res = await fetchWithTimeout(
@@ -182,7 +236,7 @@ export async function startOptimizer(
       {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ iterations, tokens, model }),
+        body:    JSON.stringify({ iterations, tokens, model, target }),
       },
     );
     return res.ok;
