@@ -3,7 +3,6 @@ import { AlertTriangle, Shield, Info, Loader2, CheckCircle2, XCircle } from 'luc
 import type { RiskResult } from '../engine/types';
 import { recordOutcome, loadFeedback, wasModelCorrect } from '../engine/feedback';
 import type { OutcomeLabel, FeedbackEntry } from '../engine/feedback';
-import type { RugGateResult } from '../services/strategyLabService';
 
 interface Props {
   result: RiskResult | null;
@@ -11,7 +10,6 @@ interface Props {
   error: string | null;
   mintAddress?: string;
   coinName?: string;
-  rugGate?: RugGateResult | null;
 }
 
 const categoryLabel: Record<string, string> = {
@@ -37,7 +35,7 @@ const outcomeConfig: Record<OutcomeLabel, { label: string; color: string; bg: st
 };
 
 export const RiskAnalysisPanel: React.FC<Props> = ({
-  result, loading, error, mintAddress, coinName, rugGate,
+  result, loading, error, mintAddress, coinName,
 }) => {
   const [existingEntry, setExistingEntry] = useState<FeedbackEntry | null>(null);
   const [justRecorded, setJustRecorded]   = useState<OutcomeLabel | null>(null);
@@ -132,23 +130,6 @@ export const RiskAnalysisPanel: React.FC<Props> = ({
           </div>
         </div>
       </div>
-
-      {/* Rug gate second-layer badge */}
-      {rugGate?.model_available && (
-        <div className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs border ${
-          rugGate.is_rug
-            ? 'bg-red-950/60 border-red-700 text-red-300'
-            : 'bg-zinc-800 border-zinc-700 text-zinc-400'
-        }`}>
-          <Shield className={`w-3.5 h-3.5 flex-none ${rugGate.is_rug ? 'text-red-400' : 'text-zinc-500'}`} />
-          <span>
-            <span className="font-semibold">Rug Gate:</span>{' '}
-            {rugGate.is_rug
-              ? `BLOCKED — ${(rugGate.probability * 100).toFixed(0)}% rug probability`
-              : `CLEAR — ${(rugGate.probability * 100).toFixed(0)}% rug probability`}
-          </span>
-        </div>
-      )}
 
       {/* 3 sub-scores */}
       <div className="grid grid-cols-3 gap-2 text-center text-xs">

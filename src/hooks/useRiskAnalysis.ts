@@ -15,17 +15,12 @@ import {
   type MLPrediction,
 } from '../services/backendService';
 import { loadFeedback } from '../engine/feedback';
-import {
-  getRugGatePrediction,
-  type RugGateResult,
-} from '../services/strategyLabService';
 
 /** Cache full analysis results for 5 minutes to avoid re-fetching on re-selection. */
 const CACHE_TTL_MS = 5 * 60_000;
 interface CachedAnalysis {
   result: RiskResult;
   features: EngineFeatures;
-  rugGate: RugGateResult | null;
   ts: number;
 }
 const analysisCache = new Map<string, CachedAnalysis>();
@@ -68,25 +63,22 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
   const [features, setFeatures] = useState<EngineFeatures | null>(null);
   const [loading,  setLoading]  = useState(false);
   const [error,    setError]    = useState<string | null>(null);
-  const [rugGate,  setRugGate]  = useState<RugGateResult | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    if (!selectedCoin) { setResult(null); setFeatures(null); setRugGate(null); return; }
+    if (!selectedCoin) { setResult(null); setFeatures(null); return; }
 
     // Serve from cache if recent enough — avoids re-fetching on coin re-selection
     const cached = analysisCache.get(selectedCoin.address);
     if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
       setResult(cached.result);
       setFeatures(cached.features);
-      setRugGate(cached.rugGate);
       return;
     }
 
     setLoading(true);
     setError(null);
     setFeatures(null);
-    setRugGate(null);
 
     (async () => {
       try {
@@ -140,10 +132,7 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
           existingOutcome,
         );
 
-        const [mlPred, rugGatePred] = await Promise.all([
-          getMLPrediction(selectedCoin.address, fullFeats),
-          getRugGatePrediction(selectedCoin.address, fullFeats),
-        ]);
+        const mlPred = await getMLPrediction(selectedCoin.address, fullFeats);
 
         if (mlPred) {
           finalResult = blendWithML(finalResult, mlPred);
@@ -154,11 +143,9 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
           analysisCache.set(selectedCoin.address, {
             result: finalResult,
             features: fullFeats,
-            rugGate: rugGatePred,
             ts: Date.now(),
           });
           setResult(finalResult);
-          setRugGate(rugGatePred);
           logAnalysis(finalResult, selectedCoin.name);
         }
       } catch (e: any) {
@@ -173,5 +160,5 @@ export function useRiskAnalysis(selectedCoin: Coin | null) {
     return () => { cancelled = true; };
   }, [selectedCoin?.address]);
 
-  return { result, features, loading, error, rugGate };
+  return { result, features, loading, error };
 }
