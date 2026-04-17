@@ -3,6 +3,7 @@
 > Read this file first at the start of every session.
 > Keep it up to date as features are built.
 > For deep implementation detail, see `ARCHITECTURE.md`.
+> This is a Solana trading terminal with Python backend and TypeScript frontend. Key APIs: Jupiter (swaps), Helius (RPC), CoinGecko (prices). Devnet has limited support — pump.fun features only work on mainnet.
 
 ---
 
@@ -11,6 +12,11 @@
 A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun token launches in real time, scores each coin using an on-chain rule-based engine, lets users look up any token by contract address, records outcomes to train the model, and imports real trading history from Axiom CSV or on-chain wallet scan so the AI can learn from actual P&L.
 
 **Stack:** Vite + React + TypeScript + Tailwind CSS (frontend) + FastAPI + XGBoost + SQLite (optional ML backend). Frontend outputs a single HTML file via `vite-plugin-singlefile`.
+
+---
+
+## File Paths & Artifacts
+When saving/loading ML models or any file artifacts, always verify the exact path the consuming code reads from before writing. Check imports and config for the canonical path.
 
 ---
 
@@ -55,6 +61,7 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 | Wallet scan trade import (Helius Enhanced Transactions API) | ✅ | `src/services/tradeImportService.ts` → `fetchWalletTrades()` |
 | Wallet scan parses pump.fun (nativeTransfers/tokenTransfers) + Jupiter (events.swap) | ✅ | `src/services/tradeImportService.ts` |
 | AI learning from imported trades (P&L → OutcomeLabel → feedback store) | ✅ | `src/services/tradeImportService.ts` → `syncTradesToFeedback()` |
+| Trade Coach — mistake classification + post-exit enrichment + coaching | ✅ | `backend/services/trade_coach_service.py`, `src/components/TradeCoachPanel.tsx` |
 | FastAPI ML backend (XGBoost, SQLite, feature storage, retrain API) | ✅ | `backend/` |
 | Backend ML blending (60/40 → 80/20 ML/rules as samples grow) | ✅ | `src/hooks/useRiskAnalysis.ts` → `blendWithML()` |
 | Each of 3 scores blended independently (collapse not derived from overall) | ✅ | `src/hooks/useRiskAnalysis.ts` |
@@ -87,13 +94,24 @@ A desktop Solana memecoin scanner and AI risk analyzer. It watches pump.fun toke
 | Sniper — dynamic priority fees (90th percentile for sniping) | ✅ | `backend/services/bot_rpc.py` → `get_dynamic_priority_fee()` |
 | Sniper — Jupiter quote retry (3 retries × 2s for TOKEN_NOT_TRADABLE) | ✅ | `backend/services/sniper_service.py` → `_snipe_buy()` retry loop |
 | Sniper — honeypot check (reverse Jupiter quote, skipped for <30s tokens) | ✅ | `backend/services/sniper_service.py` → `_honeypot_check()` |
-| Sniper — pump.fun only filter (debug mode skips non-pump.fun candidates) | ✅ | `backend/services/sniper_service.py` → `_evaluate_candidates()` |
+| Sniper — pump.fun only filter (all modes via `pump_fun_only` config) | ✅ | `backend/services/sniper_service.py` → `_evaluate_candidates()` |
+| Sniper — MC-based sell target (`target_mc_usd` config) | ✅ | `backend/services/sniper_service.py` → `_manage_positions()` |
+| Sniper — configurable MC entry window in snipe mode | ✅ | `backend/services/sniper_service.py` → `_passes_debug_sanity()` |
+| Sniper — DexScreener backend token discovery feed (45s poll) | ✅ | `backend/services/dex_discovery.py`, `sniper_service.py` → `_run_discovery_feed()` |
+| Sniper — mature filter requires upward momentum (5m AND h1 positive) | ✅ | `backend/services/sniper_service.py` → `_passes_mature_filter()` |
 | Sniper — wallet reconciliation (sync on-chain holdings with positions) | ✅ | `backend/services/sniper_service.py` → `sync_wallet_positions()` |
 | Sniper — per-position Sell button (live Jupiter sell or paper cleanup) | ✅ | `src/components/SniperBotPage.tsx`, `backend/services/sniper_service.py` → `sell_token_by_mint()` |
 | Sniper — live price refresh on status poll (DexScreener batch) | ✅ | `backend/services/sniper_service.py` → `refresh_position_prices()` |
 | Sniper — dust filter (skip tokens with ui_amount < 0.001) | ✅ | `backend/services/sniper_service.py` → `sync_wallet_positions()` |
 | Sniper — snipe mode UI (purple Snipe button, config panel, latency stats) | ✅ | `src/components/SniperBotPage.tsx` |
 | Quiet access logs (suppress noisy polling endpoints in terminal) | ✅ | `backend/main.py` → `_QuietAccessFilter` |
+| Strategy Lab — paper backtest with configurable params + slippage/fees | ✅ | `backend/services/backtest_service.py` |
+| Strategy Lab — equity curve chart with buy-and-hold baseline | ✅ | `src/components/StrategyLabPage.tsx` |
+| Strategy Lab — AI optimizer with code validation + error feedback | ✅ | `backend/services/strategy_service.py` |
+| Strategy Lab — best-strategy tracking + configurable target | ✅ | `backend/services/strategy_service.py` |
+| Strategy Lab — strategy versioning (archive + restore) | ✅ | `backend/services/strategy_service.py`, `strategy/versions/` |
+| Strategy Lab — walk-forward split backtest (in-sample / out-of-sample) | ✅ | `backend/services/backtest_service.py` → `run_backtest_split()` |
+| Strategy Lab — auto-populate tokens from imported trades | ✅ | `src/components/StrategyLabPage.tsx` |
 | Jupiter quote log noise suppressed (TOKEN_NOT_TRADABLE, NO_ROUTES_FOUND) | ✅ | `backend/services/bot_jupiter.py` |
 | Trade event 422 fix (optional v_sol_in_curve for graduated tokens) | ✅ | `backend/routers/hype.py`, `src/hooks/usePumpFunCoins.ts` |
 
@@ -347,6 +365,9 @@ src/
                                   Only renders when risk < 55 AND confidence >= 30.
     TradeImportModal.tsx          Two-tab import UI: CSV Upload | Wallet Scan.
                                   Preview table with P&L and AI outcome labels before confirming import.
+    TradeCoachPanel.tsx           Trade Coach dashboard — sub-tab on My Trades page.
+                                  Mistake distribution chart, win rate by hold duration, coaching narrative,
+                                  verdict table with expandable post-exit price trajectory.
     SniperBotPage.tsx             Full-page sniper control panel. Strategy selector, snipe mode config
                                   (priority fee, slippage, Jito toggle, strict safety). Positions tab with
                                   per-position Sell button + Sync Wallet button. Closed trades, diagnostic logs.
@@ -420,7 +441,31 @@ backend/
     sniper.py                     /api/sniper/* — start, stop, reset, status, candidates, trades, logs,
                                   sell-token, close-all, sync-wallet, sweep, analytics.
                                   Status endpoint calls refresh_position_prices() for live P&L.
+    trade_coach.py                POST /api/trade-coach/analyze — trade coaching endpoint.
+  services/
+    trade_coach_service.py        Trade Coach analysis engine. OHLCV pre-fetched ONCE per unique mint
+                                  (CoinGecko primary, GeckoTerminal fallback), then sliced per trade.
+                                  6 mistake classifications (early_exit/late_exit/panic_sell/baghold/fomo_entry/good_exit),
+                                  aggregate stats, Ollama coaching narrative (template fallback).
 ```
+
+---
+
+## Browser Compatibility
+
+When working with browser-compatible code (frontend/React), never use Node.js-only APIs like `Buffer` directly. Use polyfills or browser-native alternatives (e.g., `Uint8Array`, base64 utilities).
+
+---
+
+## Testing section
+
+After implementing any new feature or major change, run the full test suite and fix any broken tests before considering the task complete. For this project: run backend tests AND frontend tests.
+
+---
+
+## API Integration Guidelines
+
+When integrating external APIs (Jupiter, Helius, CoinGecko, Birdeye), always implement request batching, rate limiting, and timeout handling from the start. Never make unbounded parallel API calls.
 
 ---
 
@@ -468,6 +513,12 @@ CUMULITIVE_WALLET=                    # destination address for profit sweep on 
 # Optional enrichment
 VITE_BIRDEYE_API_KEY=                 # get free at birdeye.so
 VITE_SOLSCAN_API_KEY=                 # Solscan Pro key — currently unused (requires upgraded plan for DeFi activities)
+
+# CoinGecko API (Demo plan — 10k calls/month, 30 req/min)
+# Primary OHLCV source for Trade Coach + Strategy Lab backtests.
+# Falls back to GeckoTerminal (free, no key) if not set.
+VITE_COINGECKO_API_URL=https://api.coingecko.com/api/v3
+VITE_COINGECKO_API_KEY=               # get Demo key at coingecko.com
 ```
 
 ---
@@ -674,12 +725,48 @@ src/components/SniperBotPage.tsx         Snipe button, per-position Sell, Sync W
 
 ---
 
+## Strategy Lab
+
+Full-featured research workbench for developing, backtesting, and AI-optimizing trading strategies.
+
+### Features
+| Feature | Status | Key Files |
+|---------|--------|-----------|
+| Paper backtest with configurable params | ✅ | `backend/services/backtest_service.py` |
+| Slippage + fee modeling | ✅ | `backend/services/backtest_service.py` → `BacktestConfig` |
+| Buy-and-hold baseline comparison | ✅ | `backend/services/backtest_service.py` → `_compute_buy_and_hold()` |
+| Equity curve chart (recharts) | ✅ | `src/components/StrategyLabPage.tsx` |
+| Strategy code editor with validation | ✅ | `backend/services/strategy_service.py` → `_validate_strategy()` |
+| Strategy versioning (archive + restore) | ✅ | `backend/services/strategy_service.py`, `strategy/versions/` |
+| AI optimizer with error feedback to LLM | ✅ | `backend/services/strategy_service.py` → `_optimizer_loop()` |
+| Best-strategy tracking (only saves improvements) | ✅ | `backend/services/strategy_service.py` |
+| Configurable optimization target | ✅ | sharpe / win_rate / total_return / min_drawdown |
+| Walk-forward split (in-sample / out-of-sample) | ✅ | `backend/services/backtest_service.py` → `run_backtest_split()` |
+| Auto-populate tokens from My Trades | ✅ | `src/components/StrategyLabPage.tsx` "Fill from My Trades" button |
+
+### Defaults
+- **Ollama model**: `llama3.2` (set `OLLAMA_MODEL` in .env to change)
+- **Backtest**: 10 SOL initial, 25% max position, 10% stop-loss, 1% slippage, 0.25% fee
+- **Optimizer target**: Sharpe ratio (configurable in UI)
+
+### Architecture Decisions (Strategy Lab)
+| Decision | Reason |
+|----------|--------|
+| Strategy code validated before save | LLM can produce invalid code (syntax errors, missing keys, bad imports). `_validate_strategy()` catches these with compile + dry-run on sample DataFrame. |
+| Error feedback to LLM | When validation fails, the error message is included in the next iteration's prompt so the LLM can self-correct. |
+| Best-strategy tracking | Optimizer only permanently saves strategies that improve the target metric. Restores the best at end of run. |
+| Denied module list in exec | Strategy code runs in a restricted namespace — `os`, `subprocess`, `shutil`, `sys`, `pathlib`, `socket`, `http` are blocked. |
+| Strategy versioning on disk | Each save archives to `strategy/versions/strategy_v{N}.py` + `.json` sidecar with metrics. Simple, no DB needed. |
+| Default model llama3.2 | Already required for narrative generation. `qwen2.5-coder` is better for code but must be pulled separately. |
+
+---
+
 ## What's Next
 
 ### AI Scanner
 1. **DEV_DUMPING + RAPID_LP_WITHDRAWAL data** — these two critical flags are coded but always dormant; need a data source for `devDumpPct24h` and `liquidityRemovedPct24h`
 2. **Bundle detection** — populate `bundlePct` / `sniperHold` using a dedicated service
-3. **Birdeye OHLCV** — use candlestick endpoint for proper `volatility1h` calculation
+3. **CoinGecko OHLCV** — use true OHLC candle endpoint (requires resolving coin `id` first) for proper `volatility1h` calculation
 4. **Online learning** — incremental XGBoost updates without full retrains
 
 ### Sniper Bot
