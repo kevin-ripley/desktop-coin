@@ -44,6 +44,7 @@ import '@solana/wallet-adapter-react-ui/styles.css';
 import { TradeImportModal } from './components/TradeImportModal';
 import { TradeConfirmModal } from './components/TradeConfirmModal';
 import { TradeAnalyticsPanel } from './components/TradeAnalyticsPanel';
+import { TradeCoachPanel } from './components/TradeCoachPanel';
 import { BotControlPanel } from './components/BotControlPanel';
 import { useBotEngine } from './hooks/useBotEngine';
 import { useDexScreenerFeed } from './hooks/useDexScreenerFeed';
@@ -137,6 +138,7 @@ function fmtPrice(p: number): string {
 export function App() {
   const [selectedCoin, setSelectedCoin] = useState<Coin | null>(null);
   const [activeTab, setActiveTab] = useState<'scanner' | 'analysis' | 'trades' | 'ai' | 'portfolio' | 'bot' | 'sniper' | 'strategy-lab'>('scanner');
+  const [tradesSubTab, setTradesSubTab] = useState<'analytics' | 'coach'>('analytics');
   const [trades, setTrades] = useState<Trade[]>([]);
   const [isBuying, setIsBuying] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -296,7 +298,7 @@ export function App() {
   const botEngine = useBotEngine(allCoins, walletContext);
 
   // AI engine analysis for the selected coin
-  const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError, rugGate } = useRiskAnalysis(selectedCoin);
+  const { result: riskResult, features: riskFeatures, loading: riskLoading, error: riskError } = useRiskAnalysis(selectedCoin);
 
   // Engine stats for AI Lab tab
   const engineStats = getFeedbackStats();
@@ -955,7 +957,6 @@ export function App() {
                           error={riskError}
                           mintAddress={selectedCoin.address}
                           coinName={selectedCoin.name}
-                          rugGate={rugGate}
                         />
                       </div>
                       {riskResult && riskFeatures && !riskLoading && (
@@ -1514,7 +1515,40 @@ export function App() {
           })()}
 
           {activeTab === 'trades' && (
-            <TradeAnalyticsPanel />
+            <div className="space-y-6">
+              {/* Sub-tab toggle */}
+              <div className="flex gap-2 max-w-4xl mx-auto">
+                <button
+                  onClick={() => setTradesSubTab('analytics')}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
+                    tradesSubTab === 'analytics'
+                      ? 'bg-zinc-700 text-white'
+                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Analytics
+                </button>
+                <button
+                  onClick={() => setTradesSubTab('coach')}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors flex items-center gap-1.5 ${
+                    tradesSubTab === 'coach'
+                      ? 'bg-purple-600/30 text-purple-200 border border-purple-700'
+                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Brain size={14} />
+                  Trade Coach
+                </button>
+              </div>
+
+              {tradesSubTab === 'analytics' && <TradeAnalyticsPanel />}
+              {tradesSubTab === 'coach' && (
+                <TradeCoachPanel
+                  trades={importedTrades}
+                  backendOnline={backendOnline === true}
+                />
+              )}
+            </div>
           )}
 
           {activeTab === 'ai' && (() => {
@@ -2026,6 +2060,7 @@ export function App() {
               <StrategyLabPage
                 selectedCoin={selectedCoin}
                 backendOnline={backendOnline}
+                importedTrades={importedTrades}
               />
             </div>
           )}
