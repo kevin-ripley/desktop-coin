@@ -143,6 +143,15 @@ class SniperConfig:
     # Debug / testing
     bypass_filters:         bool  = False               # skip all entry filters — buys everything (debug only)
     enable_moonbag:         bool  = True                # False = TP sells 100% (no 25% moonbag left behind)
+    # Pump.fun MC-based strategy
+    pump_fun_only:          bool  = False               # True = only trade pump_feed tokens (guaranteed pump.fun)
+    target_mc_usd:          float = 0                   # MC-based sell target ($). 0 = use % TP instead.
+    # Watchlist strategy filters
+    max_dev_hold_pct:       float = 15.0                # reject if dev holds > this %
+    max_bundler_hold_pct:   float = 40.0                # reject if bundled wallets hold > this %
+    max_insider_hold_pct:   float = 40.0                # reject if insider wallets hold > this %
+    min_watchlist_volume_usd: float = 2_000             # minimum volume (USD) for watchlist buy
+    min_watchlist_mc_usd:     float = 5_500             # minimum market cap for watchlist buy
     # Snipe mode settings (active when bypass_filters=True)
     snipe_priority_fee_lam: int   = SNIPE_PRIORITY_FEE_LAM   # 200k base
     snipe_slippage_bps:     int   = SNIPE_SLIPPAGE_BPS       # 1500 (15%)
@@ -253,8 +262,10 @@ class _SniperState:
 
 
 _state = _SniperState()
-_task:      Optional[asyncio.Task] = None  # type: ignore[type-arg]
-_feed_task: Optional[asyncio.Task] = None  # autonomous pump_feed subscription
+_task:           Optional[asyncio.Task] = None  # type: ignore[type-arg]
+_feed_task:      Optional[asyncio.Task] = None  # autonomous pump_feed subscription
+_discovery_task: Optional[asyncio.Task] = None  # DexScreener discovery feed
+_watchlist_task: Optional[asyncio.Task] = None  # watchlist strategy loop
 _trade_counter = 0
 
 # Cooldown: prevent buying the same mint twice within 5 minutes
@@ -264,6 +275,42 @@ _COOLDOWN_MS = 300_000  # 5 minutes
 # Autonomous candidate pool: tokens discovered from the pump_feed (no frontend required)
 # Keyed by mint; pruned when older than SURVIVOR_MAX_AGE_SEC + 5-minute buffer.
 _autonomous_candidates: dict[str, "SniperCandidate"] = {}
+
+# Discovery candidate pool: tokens from DexScreener trending/boosts (backend-only).
+# Keyed by mint; pruned when older than 10 minutes.
+_discovery_candidates: dict[str, "SniperCandidate"] = {}
+_DISCOVERY_TTL_MS = 600_000  # 10 minutes
+
+# Watchlist: new pump.fun mints tracked for on-chain enrichment
+_mint_watchlist: dict[str, "_WatchlistEntry"] = {}
+_WATCHLIST_MIN_AGE_SEC  = 30   # wait 30s before first enrichment (need txs to exist)
+_WATCHLIST_REFRESH_SEC  = 30   # re-enrich every 30s
+
+
+@dataclass
+class _WatchlistEntry:
+    """A mint being tracked in the watchlist for enrichment + buy evaluation."""
+    mint:             str
+    dev_pubkey:       str
+    symbol:           str
+    name:             str
+    created_ts:       int    # unix ms
+    # Enrichment results
+    dev_hold_pct:     float = -1.0   # -1 = not yet enriched
+    bundler_hold_pct: float = -1.0
+    insider_hold_pct: float = -1.0
+    holder_count:     int   = 0
+    total_supply:     int   = 0
+    # DexScreener data (fetched alongside enrichment)
+    mc_usd:           float = 0.0
+    volume_usd:       float = 0.0
+    price_usd:        float = 0.0
+    liquidity_usd:    float = 0.0
+    # Tracking
+    enriched_at:      int   = 0      # unix ms of last enrichment
+    bought:           bool  = False
+    rejected_reason:  str   = ""
+
 
 # ── Diagnostic log ────────────────────────────────────────────────────────────
 
@@ -1122,9 +1169,11 @@ def _passes_mature_filter(c: SniperCandidate, cfg: SniperConfig) -> tuple[bool, 
     if c.liquidity_usd < cfg.min_liquidity_usd:
         return False, f"Liquidity ${c.liquidity_usd:,.0f} < min ${cfg.min_liquidity_usd:,.0f}"
 
-    # 10. Not in an active h1 dump (mature coins should be holding or rising)
-    if c.price_change_h1 < -20 and c.price_change_h1 != 0:
-        return False, f"h1 trending negative ({c.price_change_h1:.1f}%) — not a runner"
+    # 10. Upward momentum — require BOTH 5m and h1 to be positive (consecutive candles)
+    if c.price_change_5m <= 0 and c.price_change_5m != 0:
+        return False, f"5m momentum negative ({c.price_change_5m:.1f}%)"
+    if c.price_change_h1 <= 0 and c.price_change_h1 != 0:
+        return False, f"h1 momentum negative ({c.price_change_h1:.1f}%)"
 
     return True, "passes_mature"
 
@@ -1723,12 +1772,16 @@ async def _manage_positions(cfg: SniperConfig) -> None:
     price_map:     dict[str, float] = {}
     liquidity_map: dict[str, float] = {}
 
+    mc_map:        dict[str, float] = {}
+
     batch = await _fetch_dex_prices_batch(mint_list)
     for mint, info in batch.items():
         if info.get("price_usd", 0) > 0:
             price_map[mint]     = info["price_usd"]
         if info.get("liquidity_usd", 0) > 0:
             liquidity_map[mint] = info["liquidity_usd"]
+        if info.get("mc_usd", 0) > 0:
+            mc_map[mint]        = info["mc_usd"]
 
     to_close: list[tuple[OpenPosition, str]] = []  # (pos, exit_reason)
 
@@ -1792,7 +1845,15 @@ async def _manage_positions(cfg: SniperConfig) -> None:
             _log("INFO", f"Stop-loss hit for {pos.symbol}: {change_pct*100:.1f}%")
             continue
 
-        # --- Take-profit ---
+        # --- MC-based take-profit (when target_mc_usd is set) ---
+        if cfg.target_mc_usd > 0:
+            cur_mc = mc_map.get(pos.mint, 0)
+            if cur_mc >= cfg.target_mc_usd:
+                to_close.append((pos, "mc_target"))
+                _log("INFO", f"MC target hit for {pos.symbol}: ${cur_mc:,.0f} >= ${cfg.target_mc_usd:,.0f}")
+                continue
+
+        # --- Take-profit (% based) ---
         if change_pct >= cfg.take_profit_pct:
             use_moonbag = cfg.enable_moonbag
             sell_pct = (1 - MOONBAG_PCT) if use_moonbag else 1.0
@@ -1863,15 +1924,19 @@ def _record_closed_trade(trade: ClosedTrade) -> None:
     _log("INFO", f"Trade recorded: {trade.symbol} {trade.pnl_pct:+.1f}%  |  lifetime PnL: {_state.total_pnl_sol:+.4f} SOL")
 
 
-def _passes_debug_sanity(c: SniperCandidate) -> tuple[bool, str]:
-    """Lightweight gates for debug mode. Rejects un-tradeable garbage
+def _passes_debug_sanity(c: SniperCandidate, cfg: SniperConfig | None = None) -> tuple[bool, str]:
+    """Lightweight gates for debug/snipe mode. Rejects un-tradeable garbage
     without applying the full survivor/mature filter stack."""
     mc = c.latest_mc_usd or c.mc_usd
-    if mc < 5_000:
-        return False, f"MC ${mc:,.0f} < $5k"
+    mc_floor = cfg.mc_min_usd if cfg else 5_000
+    mc_ceil  = cfg.mc_max_usd if cfg else 0  # 0 = no upper limit
+    if mc < mc_floor:
+        return False, f"MC ${mc:,.0f} < ${mc_floor:,.0f}"
+    if mc_ceil > 0 and mc > mc_ceil:
+        return False, f"MC ${mc:,.0f} > ${mc_ceil:,.0f}"
     if c.liquidity_usd < 2_000:
         return False, f"Liquidity ${c.liquidity_usd:,.0f} < $2k"
-    if c.volume_5m_usd <= 0:
+    if c.volume_5m_usd <= 0 and mc > 5_000:
         return False, "Zero 5m volume"
     if 0 < c.buy_pressure_h1 < 0.30:
         return False, f"Buy pressure {c.buy_pressure_h1:.2f} < 0.30"
@@ -1905,6 +1970,10 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
     for c in _autonomous_candidates.values():
         if c.created_ts > 0:
             c.age_seconds = (now_ms_age - c.created_ts) // 1000
+    # Same for discovery candidates
+    for c in _discovery_candidates.values():
+        if c.created_ts > 0:
+            c.age_seconds = (now_ms_age - c.created_ts) // 1000
 
     # Frontend-pushed candidates take precedence (deduplicate by mint)
     frontend_mints = {c.mint for c in _state.candidates}
@@ -1912,7 +1981,24 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
         c for m, c in _autonomous_candidates.items()
         if m not in frontend_mints
     ]
-    all_candidates = list(_state.candidates) + autonomous_extras
+    # Discovery candidates: add tokens not already in frontend or autonomous pools
+    known_mints = frontend_mints | set(_autonomous_candidates.keys())
+    discovery_extras = [
+        c for m, c in _discovery_candidates.items()
+        if m not in known_mints
+    ]
+    all_candidates = list(_state.candidates) + autonomous_extras + discovery_extras
+
+    # ── Pump.fun-only filter (standard mode) ────────────────────────────────
+    # When pump_fun_only=True, restrict to tokens from pump_feed even in
+    # standard evaluation mode (not just bypass_filters/snipe mode).
+    if cfg.pump_fun_only and not cfg.bypass_filters:
+        autonomous_mints = set(_autonomous_candidates.keys())
+        pf_before = len(all_candidates)
+        all_candidates = [c for c in all_candidates if c.mint in autonomous_mints]
+        skipped = pf_before - len(all_candidates)
+        if skipped > 0:
+            _log("DEBUG", f"pump_fun_only: skipped {skipped} non-pump.fun candidates")
 
     candidates_to_check = [
         c for c in all_candidates
@@ -2024,7 +2110,7 @@ async def _evaluate_candidates(cfg: SniperConfig) -> None:
             if not (c.latest_mc_usd or c.mc_usd):
                 continue
             # Lightweight sanity — reject un-tradeable garbage
-            ok, reason = _passes_debug_sanity(c)
+            ok, reason = _passes_debug_sanity(c, cfg)
             if not ok:
                 debug_rejected += 1
                 continue
@@ -2750,6 +2836,295 @@ async def _run_autonomous_feed() -> None:
     _log("INFO", "Autonomous feed stopped")
 
 
+async def _run_watchlist_loop(cfg: SniperConfig) -> None:
+    """
+    Watchlist strategy: detect new pump.fun mints, enrich with on-chain data,
+    and buy when filters pass (dev hold, bundler hold, insider hold, volume, MC).
+
+    Flow:
+      1. Consume new mints from pump_feed → add to _mint_watchlist
+      2. Enrich entries older than 30s with on-chain data
+      3. Check enriched entries against filters → buy if passing
+      4. Prune entries older than max_age
+    """
+    from .mint_enrichment import enrich_mint
+
+    global _mint_watchlist
+    q = _pump_subscribe()
+
+    _log("INFO", f"Watchlist loop started (dev≤{cfg.max_dev_hold_pct}%, "
+         f"bundler≤{cfg.max_bundler_hold_pct}%, insider≤{cfg.max_insider_hold_pct}%, "
+         f"vol≥${cfg.min_watchlist_volume_usd:,.0f}, mc≥${cfg.min_watchlist_mc_usd:,.0f})")
+
+    while _state.is_running:
+        try:
+            # ── 1. Consume new mints (non-blocking, drain queue) ──────────
+            drained = 0
+            while True:
+                try:
+                    event = q.get_nowait()
+                    if event.mint not in _mint_watchlist:
+                        held_mints = {p.mint for p in _state.open_positions}
+                        if event.mint not in held_mints and event.mint not in _recently_traded:
+                            _mint_watchlist[event.mint] = _WatchlistEntry(
+                                mint       = event.mint,
+                                dev_pubkey = event.dev_pubkey or "",
+                                symbol     = event.symbol or "???",
+                                name       = event.name or "",
+                                created_ts = event.created_ts or int(time.time() * 1000),
+                            )
+                            drained += 1
+                except asyncio.QueueEmpty:
+                    break
+
+            if drained > 0:
+                _log("DEBUG", f"Watchlist: {drained} new mints added ({len(_mint_watchlist)} tracked)")
+
+            now_ms = int(time.time() * 1000)
+            slots_available = cfg.max_positions - len(_state.open_positions)
+
+            # ── 2. Prune old, bought, and rejected entries ─────────────────
+            max_age_ms = cfg.max_age_seconds * 1000
+            before = len(_mint_watchlist)
+            _mint_watchlist = {
+                m: e for m, e in _mint_watchlist.items()
+                if (now_ms - e.created_ts) < max_age_ms
+                and not e.bought
+                and not e.rejected_reason
+            }
+            pruned = before - len(_mint_watchlist)
+            if pruned > 0:
+                _log("DEBUG", f"Watchlist: pruned {pruned} entries (aged/bought/rejected)")
+
+            # ── 3. Enrich entries that are old enough + stale ─────────────
+            entries_to_enrich = [
+                e for e in _mint_watchlist.values()
+                if not e.bought
+                and not e.rejected_reason
+                and (now_ms - e.created_ts) >= _WATCHLIST_MIN_AGE_SEC * 1000
+                and (now_ms - e.enriched_at) >= _WATCHLIST_REFRESH_SEC * 1000
+            ]
+
+            # Limit enrichment to 5 per cycle to control RPC load
+            for entry in entries_to_enrich[:5]:
+                try:
+                    enrichment = await enrich_mint(entry.mint, entry.dev_pubkey, entry.created_ts)
+                    entry.dev_hold_pct     = enrichment.dev_hold_pct
+                    entry.bundler_hold_pct = enrichment.bundler_hold_pct
+                    entry.insider_hold_pct = enrichment.insider_hold_pct
+                    entry.holder_count     = enrichment.holder_count
+                    entry.total_supply     = enrichment.total_supply
+                    entry.enriched_at      = now_ms
+
+                    if enrichment.error:
+                        _log("DEBUG", f"Enrichment partial for {entry.symbol}: {enrichment.error}")
+
+                except Exception as exc:
+                    _log("DEBUG", f"Enrichment failed for {entry.symbol}: {exc}")
+                    continue
+
+            # ── 3b. Fetch DexScreener data for enriched entries ───────────
+            enriched_mints = [
+                e.mint for e in _mint_watchlist.values()
+                if e.dev_hold_pct >= 0 and not e.bought and not e.rejected_reason
+            ]
+            if enriched_mints:
+                dex_data = await _fetch_dex_prices_batch(enriched_mints[:30])
+                for e in _mint_watchlist.values():
+                    info = dex_data.get(e.mint)
+                    if info:
+                        e.mc_usd       = info.get("mc_usd", 0)
+                        e.volume_usd   = info.get("volume_h1_usd", 0)
+                        e.price_usd    = info.get("price_usd", 0)
+                        e.liquidity_usd = info.get("liquidity_usd", 0)
+
+            # ── 4. Evaluate enriched entries against filters ──────────────
+            if slots_available <= 0:
+                await asyncio.sleep(2)
+                continue
+
+            bought_this_cycle = 0
+            for entry in list(_mint_watchlist.values()):
+                if bought_this_cycle >= slots_available:
+                    break
+                if entry.bought or entry.rejected_reason:
+                    continue
+                if entry.dev_hold_pct < 0:
+                    continue  # not yet enriched
+
+                # Check daily loss limit
+                if _state.stopped_reason:
+                    break
+
+                # ── Filter checks ─────────────────────────────────────────
+                reject = ""
+                if entry.dev_hold_pct > cfg.max_dev_hold_pct:
+                    reject = f"dev hold {entry.dev_hold_pct:.1f}% > {cfg.max_dev_hold_pct}%"
+                elif entry.bundler_hold_pct > cfg.max_bundler_hold_pct:
+                    reject = f"bundler hold {entry.bundler_hold_pct:.1f}% > {cfg.max_bundler_hold_pct}%"
+                elif entry.insider_hold_pct > cfg.max_insider_hold_pct:
+                    reject = f"insider hold {entry.insider_hold_pct:.1f}% > {cfg.max_insider_hold_pct}%"
+                elif entry.volume_usd < cfg.min_watchlist_volume_usd and entry.mc_usd > 0:
+                    reject = f"volume ${entry.volume_usd:,.0f} < ${cfg.min_watchlist_volume_usd:,.0f}"
+                elif entry.mc_usd > 0 and entry.mc_usd < cfg.min_watchlist_mc_usd:
+                    reject = f"MC ${entry.mc_usd:,.0f} < ${cfg.min_watchlist_mc_usd:,.0f}"
+                elif entry.price_usd <= 0 and entry.mc_usd <= 0:
+                    continue  # no DexScreener data yet — wait for next cycle
+
+                if reject:
+                    entry.rejected_reason = reject
+                    _log("INFO", f"Watchlist REJECT {entry.symbol}: {reject}",
+                         {"mint": entry.mint[:12], "dev": f"{entry.dev_hold_pct:.1f}%",
+                          "bundler": f"{entry.bundler_hold_pct:.1f}%",
+                          "insider": f"{entry.insider_hold_pct:.1f}%"})
+                    continue
+
+                # ── All filters pass → BUY ────────────────────────────────
+                _log("INFO", f"Watchlist BUY {entry.symbol} — "
+                     f"dev={entry.dev_hold_pct:.1f}% bundler={entry.bundler_hold_pct:.1f}% "
+                     f"insider={entry.insider_hold_pct:.1f}% mc=${entry.mc_usd:,.0f} "
+                     f"vol=${entry.volume_usd:,.0f}",
+                     {"mint": entry.mint})
+
+                # Build a SniperCandidate for the existing buy functions
+                candidate = SniperCandidate(
+                    mint             = entry.mint,
+                    symbol           = entry.symbol,
+                    name             = entry.name,
+                    mc_usd           = entry.mc_usd,
+                    price_usd        = entry.price_usd,
+                    volume_5m_usd    = 0,
+                    volume_h1_usd    = entry.volume_usd,
+                    volume_h6_usd    = 0,
+                    bot_volume_ratio = 0,
+                    holder_count     = entry.holder_count,
+                    liquidity_usd    = entry.liquidity_usd,
+                    age_seconds      = (now_ms - entry.created_ts) // 1000,
+                    risk_score       = 0,
+                    mint_revoked       = False,
+                    mint_revoked_known = False,
+                    has_socials        = False,
+                    lp_locked          = False,
+                    dev_hold_pct       = entry.dev_hold_pct,
+                    price_change_5m  = 0,
+                    price_change_h1  = 0,
+                    buy_pressure_h1  = 0.5,
+                    latest_price_usd = entry.price_usd,
+                    latest_mc_usd    = entry.mc_usd,
+                    enriched_at      = entry.enriched_at,
+                    created_ts       = entry.created_ts,
+                )
+
+                if _state.is_simulation:
+                    pos = _paper_buy(candidate, cfg, "watchlist")
+                else:
+                    pos = await _live_buy(candidate, cfg, "watchlist")
+
+                if pos:
+                    _state.open_positions.append(pos)
+                    asyncio.create_task(_async_db_upsert_position(pos))
+                    entry.bought = True
+                    bought_this_cycle += 1
+                    mode = "LIVE" if not _state.is_simulation else "PAPER"
+                    _log("INFO", f"[WATCHLIST:{mode}] Opened position #{len(_state.open_positions)}/{cfg.max_positions} {entry.symbol}")
+
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            _log("ERROR", f"Watchlist loop error: {exc}")
+
+        # Manage existing positions (SL/TP/timeout/MC target)
+        try:
+            await _manage_positions(cfg)
+        except Exception as exc:
+            _log("ERROR", f"Position management error: {exc}")
+
+        await asyncio.sleep(2)  # 2s cycle
+
+    _log("INFO", "Watchlist loop stopped")
+
+
+async def _run_discovery_feed() -> None:
+    """
+    Poll DexScreener for trending/boosted Solana tokens every 45s.
+    Converts results into SniperCandidate objects and stores them in
+    _discovery_candidates for the evaluation loop to pick up.
+
+    This gives the mature strategy access to tokens beyond the pump.fun
+    WebSocket — any trending Solana token with volume.
+    """
+    from .dex_discovery import poll_dexscreener_candidates, POLL_INTERVAL_S
+
+    global _discovery_candidates
+
+    _log("INFO", "DexScreener discovery feed started")
+
+    while _state.is_running:
+        try:
+            raw_candidates = await poll_dexscreener_candidates()
+
+            now_ms = int(time.time() * 1000)
+            added = 0
+            for raw in raw_candidates:
+                mint = raw["mint"]
+                # Skip mints already held or on cooldown
+                held = {p.mint for p in _state.open_positions}
+                if mint in held or mint in _recently_traded:
+                    continue
+                # Build SniperCandidate from discovery data
+                _discovery_candidates[mint] = SniperCandidate(
+                    mint             = mint,
+                    symbol           = raw.get("symbol", "???"),
+                    name             = raw.get("name", ""),
+                    mc_usd           = raw.get("mc_usd", 0),
+                    price_usd        = raw.get("price_usd", 0),
+                    volume_5m_usd    = raw.get("volume_5m_usd", 0),
+                    volume_h1_usd    = raw.get("volume_h1_usd", 0),
+                    volume_h6_usd    = raw.get("volume_h6_usd", 0),
+                    bot_volume_ratio = raw.get("bot_volume_ratio", 0),
+                    holder_count     = 0,  # not available from DexScreener batch
+                    liquidity_usd    = raw.get("liquidity_usd", 0),
+                    age_seconds      = raw.get("age_seconds", 0),
+                    risk_score       = 0,  # not available (AI scorer runs on frontend)
+                    mint_revoked       = False,
+                    mint_revoked_known = False,
+                    has_socials        = False,
+                    lp_locked          = False,
+                    dev_hold_pct       = 0,
+                    price_change_5m  = raw.get("price_change_5m", 0),
+                    price_change_h1  = raw.get("price_change_h1", 0),
+                    buy_pressure_h1  = raw.get("buy_pressure_h1", 0.5),
+                    latest_price_usd = raw.get("price_usd", 0),
+                    latest_mc_usd    = raw.get("mc_usd", 0),
+                    enriched_at      = now_ms,
+                    created_ts       = raw.get("created_ts", 0),
+                )
+                added += 1
+
+            # Prune stale discovery candidates (older than 10 min)
+            _discovery_candidates = {
+                m: c for m, c in _discovery_candidates.items()
+                if c.enriched_at > 0 and (now_ms - c.enriched_at) < _DISCOVERY_TTL_MS
+            }
+
+            if added > 0 or _state.cycle_count % 20 == 0:
+                _log("INFO", f"Discovery: {added} new candidates from DexScreener "
+                     f"({len(_discovery_candidates)} tracked, {len(raw_candidates)} total fetched)")
+
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            _log("DEBUG", f"Discovery feed error (non-fatal): {exc}")
+
+        # Wait before next poll
+        try:
+            await asyncio.sleep(POLL_INTERVAL_S)
+        except asyncio.CancelledError:
+            break
+
+    _log("INFO", "DexScreener discovery feed stopped")
+
+
 # ── Main bot loop ─────────────────────────────────────────────────────────────
 
 async def _run_sniper(cfg: SniperConfig) -> None:
@@ -2947,10 +3322,19 @@ async def start_sniper(config_dict: dict) -> dict:
 
     # asyncio.create_task() works because this is an async function called from
     # an async FastAPI endpoint — we're already inside the event loop.
+    global _feed_task, _snipe_task, _discovery_task, _watchlist_task
+
+    if cfg.strategy == "watchlist":
+        # Watchlist strategy: dedicated loop with on-chain enrichment
+        _watchlist_task = asyncio.create_task(_run_watchlist_loop(cfg))
+        _task = asyncio.create_task(_run_sniper(cfg))  # keep for position management fallback
+        _log("INFO", f"Watchlist strategy started | pump.fun only, max_age={cfg.max_age_seconds}s")
+        return {"ok": True, "message": f"Sniper started | strategy=watchlist"}
+
     _task = asyncio.create_task(_run_sniper(cfg))
     # Autonomous feed: subscribe to pump_feed so bot works without the frontend tab open
-    global _feed_task, _snipe_task
     _feed_task = asyncio.create_task(_run_autonomous_feed())
+    _discovery_task = asyncio.create_task(_run_discovery_feed())
 
     # ── Snipe mode: start event-driven feed when bypass_filters is active ──
     if cfg.bypass_filters:
@@ -2962,7 +3346,7 @@ async def start_sniper(config_dict: dict) -> dict:
 
 async def stop_sniper() -> dict:
     """Stop the sniper gracefully."""
-    global _task, _feed_task, _snipe_task
+    global _task, _feed_task, _snipe_task, _discovery_task, _watchlist_task
     _state.is_running     = False
     _state.stopped_reason = "manual_stop"
     if _task and not _task.done():
@@ -2971,6 +3355,10 @@ async def stop_sniper() -> dict:
         _feed_task.cancel()
     if _snipe_task and not _snipe_task.done():
         _snipe_task.cancel()
+    if _discovery_task and not _discovery_task.done():
+        _discovery_task.cancel()
+    if _watchlist_task and not _watchlist_task.done():
+        _watchlist_task.cancel()
     _log("INFO", "Sniper stopped by user")
     return {
         "ok":            True,

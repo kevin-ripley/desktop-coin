@@ -25,7 +25,7 @@ import {
   Activity, AlertTriangle, Shield, Zap, BarChart2, Clock, Eye,
 } from 'lucide-react';
 import {
-  DEFAULT_SNIPER_CONFIG, TEST_SNIPER_CONFIG, MATURE_SNIPER_CONFIG, DEBUG_SNIPER_CONFIG,
+  DEFAULT_SNIPER_CONFIG, TEST_SNIPER_CONFIG, MATURE_SNIPER_CONFIG, DEBUG_SNIPER_CONFIG, WATCHLIST_SNIPER_CONFIG,
   startSniper, stopSniper, resetSniper, sweepSniperProfits, closeAllPositions,
   getSniperStatus, pushSniperCandidates, getSniperLogs,
   sellTokenByMint, syncWalletPositions,
@@ -178,6 +178,11 @@ const STRATEGY_INFO: Record<SniperStrategy, { label: string; description: string
     label:       'Mature Momentum',
     description: 'Buy coins ≥20min old, MC $20k–$500k, h1 vol ≥$10k. Proven survivors with sustained activity.',
     color:       'amber',
+  },
+  watchlist: {
+    label:       'Watchlist',
+    description: 'Pump.fun only. Caches new mints, enriches on-chain (dev/bundler/insider hold), buys when filters pass.',
+    color:       'purple',
   },
 };
 
@@ -513,11 +518,16 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
           <div className="mb-3">
             <label className="block text-gray-400 text-xs mb-1">Strategy</label>
             <div className="flex gap-2 flex-wrap">
-              {(['survivor', 'pregrad', 'both', 'mature'] as SniperStrategy[]).map(s => (
+              {(['survivor', 'pregrad', 'both', 'mature', 'watchlist'] as SniperStrategy[]).map(s => (
                 <button
                   key={s}
                   onClick={() => {
-                    if (s === 'mature') {
+                    if (s === 'watchlist') {
+                      setConfig(c => ({
+                        ...c,
+                        ...WATCHLIST_SNIPER_CONFIG,
+                      }));
+                    } else if (s === 'mature') {
                       setConfig(c => ({
                         ...c,
                         strategy:          'mature',
@@ -550,13 +560,15 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
                   disabled={isRunning}
                   className={`flex-1 py-1 text-xs rounded border transition-colors ${
                     config.strategy === s
-                      ? s === 'mature'
-                        ? 'bg-amber-700 border-amber-600 text-white'
-                        : 'bg-emerald-700 border-emerald-600 text-white'
+                      ? s === 'watchlist'
+                        ? 'bg-purple-700 border-purple-600 text-white'
+                        : s === 'mature'
+                          ? 'bg-amber-700 border-amber-600 text-white'
+                          : 'bg-emerald-700 border-emerald-600 text-white'
                       : 'bg-gray-700/40 border-gray-600 text-gray-400 hover:border-gray-500'
                   } disabled:opacity-50`}
                 >
-                  {s === 'survivor' ? 'Survivor' : s === 'pregrad' ? 'Pre-Grad' : s === 'both' ? 'Both' : 'Mature'}
+                  {s === 'survivor' ? 'Survivor' : s === 'pregrad' ? 'Pre-Grad' : s === 'both' ? 'Both' : s === 'mature' ? 'Mature' : 'Watchlist'}
                 </button>
               ))}
             </div>
@@ -692,6 +704,78 @@ export default function SniperBotPage({ coins }: SniperBotPageProps) {
               </div>
             )}
           </div>
+
+          {/* Pump.fun only + MC target */}
+          <div className="grid grid-cols-2 gap-2 mt-2">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={config.pump_fun_only ?? false}
+                onChange={e => setConfig(c => ({ ...c, pump_fun_only: e.target.checked }))}
+                disabled={isRunning}
+                className="accent-purple-500"
+              />
+              <label className="text-gray-400 text-xs">Pump.fun Only</label>
+            </div>
+            <div>
+              <label className="block text-gray-400 text-xs mb-1">Sell at MC ($)</label>
+              <input
+                type="number" min={0} step={1000}
+                value={config.target_mc_usd ?? 0}
+                onChange={e => setConfig(c => ({ ...c, target_mc_usd: +e.target.value }))}
+                disabled={isRunning}
+                className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50"
+                placeholder="0 = use % TP"
+              />
+            </div>
+          </div>
+
+          {/* Watchlist filters (only show when strategy = watchlist) */}
+          {config.strategy === 'watchlist' && (
+            <div className="grid grid-cols-3 gap-2 mt-2 bg-purple-950/30 border border-purple-800/50 rounded-lg p-3">
+              <div className="col-span-3 text-[10px] uppercase tracking-widest text-purple-400 mb-1">Watchlist Filters</div>
+              <div>
+                <label className="block text-gray-400 text-[10px] mb-0.5">Max Dev Hold %</label>
+                <input type="number" min={0} max={100} step={1}
+                  value={config.max_dev_hold_pct ?? 15}
+                  onChange={e => setConfig(c => ({ ...c, max_dev_hold_pct: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50" />
+              </div>
+              <div>
+                <label className="block text-gray-400 text-[10px] mb-0.5">Max Bundler %</label>
+                <input type="number" min={0} max={100} step={5}
+                  value={config.max_bundler_hold_pct ?? 40}
+                  onChange={e => setConfig(c => ({ ...c, max_bundler_hold_pct: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50" />
+              </div>
+              <div>
+                <label className="block text-gray-400 text-[10px] mb-0.5">Max Insider %</label>
+                <input type="number" min={0} max={100} step={5}
+                  value={config.max_insider_hold_pct ?? 40}
+                  onChange={e => setConfig(c => ({ ...c, max_insider_hold_pct: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50" />
+              </div>
+              <div>
+                <label className="block text-gray-400 text-[10px] mb-0.5">Min Volume ($)</label>
+                <input type="number" min={0} step={500}
+                  value={config.min_watchlist_volume_usd ?? 2000}
+                  onChange={e => setConfig(c => ({ ...c, min_watchlist_volume_usd: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50" />
+              </div>
+              <div>
+                <label className="block text-gray-400 text-[10px] mb-0.5">Min MC ($)</label>
+                <input type="number" min={0} step={500}
+                  value={config.min_watchlist_mc_usd ?? 5500}
+                  onChange={e => setConfig(c => ({ ...c, min_watchlist_mc_usd: +e.target.value }))}
+                  disabled={isRunning}
+                  className="w-full bg-gray-900 border border-gray-600 rounded px-2 py-1 text-white text-xs disabled:opacity-50" />
+              </div>
+            </div>
+          )}
 
           {/* Require revoked mint toggle */}
           <div className="mt-3 flex items-center gap-2">

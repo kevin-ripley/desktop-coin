@@ -53,6 +53,15 @@ class StartSniperRequest(BaseModel):
     sell_slippage_pct:       float = 0.25
     bypass_filters:          bool  = False
     enable_moonbag:          bool  = True
+    # Pump.fun MC-based strategy
+    pump_fun_only:           bool  = False
+    target_mc_usd:           float = 0
+    # Watchlist strategy filters
+    max_dev_hold_pct:        float = 15.0
+    max_bundler_hold_pct:    float = 40.0
+    max_insider_hold_pct:    float = 40.0
+    min_watchlist_volume_usd: float = 2_000.0
+    min_watchlist_mc_usd:     float = 5_500.0
     # Snipe mode settings (active when bypass_filters=True)
     snipe_priority_fee_lam:  int   = 200_000
     snipe_slippage_bps:      int   = 1500

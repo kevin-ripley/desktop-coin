@@ -17,7 +17,7 @@ const BACKEND_BASE = 'http://localhost:8000';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
-export type SniperStrategy = 'survivor' | 'pregrad' | 'both' | 'mature';
+export type SniperStrategy = 'survivor' | 'pregrad' | 'both' | 'mature' | 'watchlist';
 
 export interface SniperConfig {
   strategy:            SniperStrategy;
@@ -44,6 +44,15 @@ export interface SniperConfig {
   sell_slippage_pct?:      number;  // sell slippage as decimal (0.25 = 25%)
   bypass_filters:          boolean; // skip all entry filters — debug/testing only
   enable_moonbag?:         boolean; // default true; false = TP sells 100% (no moonbag)
+  // Pump.fun MC-based strategy
+  pump_fun_only?:          boolean; // true = only trade pump_feed tokens (pump.fun)
+  target_mc_usd?:          number;  // MC-based sell target ($). 0 = use % TP instead.
+  // Watchlist strategy filters
+  max_dev_hold_pct?:       number;  // max dev wallet holding % (default 15)
+  max_bundler_hold_pct?:   number;  // max bundled wallets holding % (default 40)
+  max_insider_hold_pct?:   number;  // max insider wallets holding % (default 40)
+  min_watchlist_volume_usd?: number; // min volume USD for watchlist buy (default 2000)
+  min_watchlist_mc_usd?:     number; // min market cap for watchlist buy (default 5500)
   // Snipe mode settings (active when bypass_filters=true)
   snipe_priority_fee_lam?: number;  // priority fee in lamports (default 200k)
   snipe_slippage_bps?:     number;  // max slippage in basis points (default 1500 = 15%)
@@ -183,28 +192,34 @@ export const DEFAULT_SNIPER_CONFIG: SniperConfig = {
   bypass_filters:      false,
 };
 
-/** Debug/Snipe config — ultra-fast token sniping with 12-point safety scoring.
- *  Bypasses heavy filters. Uses Jito bundles + dynamic priority fees.
- *  TP/SL calibrated for real pump.fun slippage (~20% round-trip drag).
- *  Buy: 0.005 SOL, slippage 15%. Sell slippage: 25%.
- *  Auto-sell after 10 min if neither TP nor SL hit. */
+/** Pump.fun Snipe config — buy new pump.fun mints at $3k-$5k MC, sell at $7k MC.
+ *  Uses bypass_filters for pump.fun-only sourcing + lightweight sanity gates.
+ *  12-point safety scoring. Jito bundles + dynamic priority fees.
+ *  Hard SL at -15% as safety net. Auto-sell after 10 min if no target hit. */
 export const DEBUG_SNIPER_CONFIG: SniperConfig = {
   ...DEFAULT_SNIPER_CONFIG,
-  bypass_filters:          true,
-  position_sol:            0.005,  // 0.005 SOL per trade
+  bypass_filters:          true,     // pump.fun only + lightweight gates
+  pump_fun_only:           true,     // only trade pump_feed tokens
+  position_sol:            0.005,    // 0.005 SOL per trade
   max_positions:           5,
-  stop_loss_pct:           0.12,   // 12% mid-price SL → ~22% actual loss after sell slippage
-  take_profit_pct:         0.60,   // 60% mid-price TP → ~38% net after drag
+  // MC-based entry window
+  mc_min_usd:              3_000,    // buy above $3k MC
+  mc_max_usd:              5_000,    // buy below $5k MC
+  // MC-based exit
+  target_mc_usd:           7_000,    // sell when MC reaches $7k
+  // Safety net exits
+  stop_loss_pct:           0.15,     // -15% hard stop
+  take_profit_pct:         1.50,     // 150% fallback TP (MC target should hit first)
   daily_loss_limit_sol:    -0.10,
-  enable_moonbag:          false,
-  price_check_interval_ms: 3_000,  // check TP/SL every 3s
-  price_check_duration_ms: 600_000, // auto-sell after 10 min if no TP/SL
-  sell_slippage_pct:       0.25,   // 25% sell slippage
+  enable_moonbag:          false,    // full exit on target
+  price_check_interval_ms: 3_000,    // check every 3s
+  price_check_duration_ms: 600_000,  // auto-sell after 10 min if no target hit
+  sell_slippage_pct:       0.25,     // 25% sell slippage
   // Snipe mode
-  snipe_priority_fee_lam:  200_000, // 200k lamports (dynamic adjustment on top)
-  snipe_slippage_bps:      1500,    // 15% for fresh pump.fun tokens
-  use_jito:                true,    // dual submit: Jito + RPC
-  snipe_safety_strict:     false,   // only reject on hard-kill flags
+  snipe_priority_fee_lam:  200_000,
+  snipe_slippage_bps:      1500,     // 15% for fresh pump.fun tokens
+  use_jito:                true,
+  snipe_safety_strict:     false,
 };
 
 /** Mature momentum config — coins ≥20min old, MC ≥$20k, h1 vol ≥$10k. */
@@ -237,6 +252,33 @@ export const TEST_SNIPER_CONFIG: SniperConfig = {
   min_buy_pressure:     0.0,
   min_volume_h1_usd:    0,
   bypass_filters:       false,
+};
+
+/** Watchlist config — pump.fun only, on-chain enrichment, dev/bundler/insider filters.
+ *  Detects new mints, caches them, enriches with RPC data, buys when filters pass.
+ *  SL/TP fully configurable. */
+export const WATCHLIST_SNIPER_CONFIG: SniperConfig = {
+  ...DEFAULT_SNIPER_CONFIG,
+  strategy:                'watchlist',
+  pump_fun_only:           true,
+  max_age_seconds:         900,          // 15 min watchlist window
+  min_age_seconds:         0,
+  // On-chain filters
+  max_dev_hold_pct:        15,           // max dev holding %
+  max_bundler_hold_pct:    40,           // max bundler holding %
+  max_insider_hold_pct:    40,           // max insider holding %
+  min_watchlist_volume_usd: 2_000,       // min volume $2k
+  min_watchlist_mc_usd:     5_500,       // min MC $5.5k
+  // Position management
+  position_sol:            0.05,
+  stop_loss_pct:           0.15,         // -15% hard stop
+  take_profit_pct:         0.35,         // +35% TP
+  max_positions:           5,
+  enable_moonbag:          false,
+  price_check_interval_ms: 3_000,
+  price_check_duration_ms: 600_000,      // auto-sell after 10 min
+  sell_slippage_pct:       0.25,
+  bypass_filters:          false,
 };
 
 // ── API helpers ────────────────────────────────────────────────────────────
