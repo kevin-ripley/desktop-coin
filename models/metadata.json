@@ -4,7 +4,7 @@
   "training_samples": 30,
   "labeled_samples": 30,
   "bad_outcome_rate": 0.3,
-  "last_trained_at": "2026-04-16T23:57:19.989792",
+  "last_trained_at": "2026-04-17T08:32:30.045501",
   "feature_importance": {
     "top10_holder_pct": 0.4423,
     "mint_authority_active": 0.2962,
